@@ -523,23 +523,24 @@ def test_flow_rule_camclay_dilatancy_orthogonal(test, device):
 
 
 def test_flow_rule_camclay_dilatancy_orthogonal_aniso(test, device):
-    """Cam-clay with dilatancy=1.0 (associated), anisotropic D: stress displacement normal to yield surface."""
+    """Return the same admissible stress and associated flow for both guesses."""
     D = np.array([2.0, 0.5, 1.0, 3.0, 0.1, 1.5], dtype=np.float32)
     b = np.array([0.0, 100.0, -50.0, 30.0, 0.0, 0.0], dtype=np.float32)
-    r = np.zeros(6, dtype=np.float32)
     yp = _make_yield_params(friction=0.5, yield_pressure=1000.0, yield_stress=0.0, dilatancy=1.0, tensile_ratio=0.0)
 
-    u = _run_camclay(D, b, r, yp, device)
-    r_proj = (u - b) / D
+    apex = np.zeros(6, dtype=np.float32)
+    center = apex.copy()
+    center[0] = yp[0] / 2.0
+    u_apex = _run_camclay(D, b, apex, yp, device)
+    u_center = _run_camclay(D, b, center, yp, device)
+    np.testing.assert_allclose(u_apex, u_center, atol=1e-5, rtol=1e-6)
 
-    # For dilatancy!=0, r_0 = r_guess - (D*r_guess + b) / max(D); with r_guess=0: r_0 = -b/max(D)
-    r_0 = -b / np.max(D)
-    delta_r = r_proj - r_0
-
-    grad_f = _yield_surface_normal_camclay(r_proj, yp)
-    check_yield_normal_alignment(test, delta_r, grad_f)
-    # u_T / r_T alignment doesn't hold for cam-clay associated flow with anisotropic D
-    check_flow_rule_invariants(test, u, D, b, yp, _eval_shear_yield_camclay, device, check_alignment=False)
+    stress = (u_apex - b) / D
+    grad_f = _yield_surface_normal_camclay(stress, yp)
+    test.assertGreater(np.linalg.norm(u_apex), 1.0)
+    cosine = np.dot(-u_apex, grad_f) / (np.linalg.norm(u_apex) * np.linalg.norm(grad_f))
+    test.assertAlmostEqual(float(cosine), 1.0, places=5)
+    check_flow_rule_invariants(test, u_apex, D, b, yp, _eval_shear_yield_camclay, device, check_alignment=False)
 
 
 # ---------------------------------------------------------------------------

@@ -116,7 +116,9 @@ def shear_yield_stress(yield_params: YieldParamVec, r_N: float):
 def shear_yield_stress_camclay(yield_params: YieldParamVec, r_N: float):
     r_N_min, r_N_max = normal_yield_bounds(yield_params)
 
-    mu = wp.where(r_N_max > 0.0, wp.max(0.0, yield_params[3] / r_N_max), 0.0)
+    if r_N_max <= 0.0:
+        return 0.0, 0.0, 0.0, 0.0
+    mu = wp.max(0.0, yield_params[3] / r_N_max)
 
     r_N = wp.clamp(r_N, r_N_min, r_N_max)
 
@@ -543,80 +545,60 @@ def solve_sliding_aniso(
 def solve_flow_rule_camclay(
     D: vec6,
     b: vec6,
-    r: vec6,
+    _r_guess: vec6,
     yield_params: YieldParamVec,
 ):
-    use_nacc = get_dilatancy(yield_params) == 0.0
-
-    if use_nacc:
-        r_0 = -wp.cw_div(b, D)
-    else:
-        u = wp.cw_mul(r, D) + b
-        r_0 = r - u / wp.max(D)
-
-    r_N0 = r_0[0]
-    r_T = r_0
-    r_T[0] = 0.0
-
-    ys, _dys, r_N_min, r_N_max = shear_yield_stress_camclay(yield_params, r_N0)
-
+    r_N_min, r_N_max = normal_yield_bounds(yield_params)
     if r_N_max <= 0.0:
         return b
 
-    if wp.length_sq(r_T) < ys * ys:
-        return vec6(0.0)
+    trial = -wp.cw_div(b, D)
+    r_N = wp.clamp(trial[0], r_N_min, r_N_max)
 
-    if use_nacc:
-        # Non-Associated Cam Clay
+    if get_dilatancy(yield_params) == 0.0:
+        ys, _dys, _minimum, _maximum = shear_yield_stress_camclay(yield_params, r_N)
         b_T = b
         b_T[0] = 0.0
         u = solve_sliding_no_dilatancy(D, b_T, ys)
-        r_N = wp.clamp(r_N0, r_N_min, r_N_max)
         u[0] = D[0] * r_N + b[0]
         return u
 
-    # Associated yield surface: project on 2d ellipse
+    normal_radius = 0.5 * (r_N_max - r_N_min)
+    beta = wp.max(0.0, yield_params[3] / r_N_max) / wp.sqrt(1.0 - 2.0 * r_N_min / r_N_max)
+    shear_radius = beta * normal_radius
+    if shear_radius <= 0.0:
+        u = b
+        u[0] += D[0] * r_N
+        return u
 
-    mu = wp.where(r_N_max > 0.0, wp.max(0.0, yield_params[3] / r_N_max), 0.0)
-    beta_sq = mu * mu / (1.0 - 2.0 * (r_N_min / r_N_max))
+    # Map the ellipse to a unit ball. Its projection metric in these coordinates
+    # has diagonal entries D_i * radius_i**2, up to an arbitrary common scale.
+    radius = vec6(shear_radius)
+    radius[0] = normal_radius
+    displacement = trial
+    displacement[0] -= 0.5 * (r_N_min + r_N_max)
+    x = wp.cw_div(displacement, radius)
+    x_norm = wp.length(x)
+    if x_norm <= 1.0:
+        return vec6(0.0)
 
-    # z = y^2 = beta_sq (r_N_max - r_N) (r_N - r_N_min) = - beta_sq (r_N - r_N_mid)^2 + c^2
-    # with c2 = beta_sq * (r_N_mid^2 - r_N_min * r_N_max)
-    r_mid = 0.5 * (r_N_min + r_N_max)
-    beta = wp.sqrt(beta_sq)
-    c_sq = beta_sq * (r_mid * r_mid - r_N_min * r_N_max)
-    c = wp.sqrt(c_sq)
+    scaled_radius = radius / wp.max(radius)
+    metric = wp.cw_mul(D / wp.max(D), wp.cw_mul(scaled_radius, scaled_radius))
+    numerator = wp.cw_mul(metric, x)
+    lower = float(0.0)
+    upper = wp.min(wp.length(numerator), wp.max(metric) * (x_norm - 1.0))
+    for _iteration in range(40):
+        multiplier = 0.5 * (upper + lower)
+        projected = wp.cw_div(numerator, metric + vec6(multiplier))
+        if wp.length_sq(projected) > 1.0:
+            lower = multiplier
+        else:
+            upper = multiplier
+        if upper - lower <= 1.0e-6 * upper:
+            break
 
-    # x = r_N - r_mid
-    # y^2 + beta_sq x^2 = c^2
-
-    y = wp.length(r_T)
-    x = r_N0 - r_mid
-
-    # Add a dummy normal component so we can reuse the sliding solver
-    W = wp.vec3(1.0, beta, 1.0)
-    W_sq = wp.vec3(1.0, beta_sq, 1.0)
-    W_sq_inv = wp.vec3(1.0, 1.0 / beta_sq, 1.0)
-
-    X0 = wp.vec3(0.0, x, y)
-    WinvX0 = wp.cw_div(X0, W)
-
-    # |Y| = c = |W X|
-    # W_inv Y + alpha W Y = X0
-    # W^-2 Y - W_inv X0 = - alpha Y = Z
-
-    Z = solve_sliding_no_dilatancy(W_sq_inv, -WinvX0, c)
-    Y = wp.cw_mul(W_sq, Z + WinvX0)
-
-    X = wp.cw_div(Y, W)
-
-    r_N = r_mid + X[1]
-    murn = wp.abs(X[2])
-
-    r = wp.normalize(r_T) * murn
-    r[0] = r_N
-    u = wp.cw_mul(r, D) + b
-    return u
+    # Evaluate D * (r - trial) directly to avoid subtracting two stresses.
+    return -wp.cw_mul(wp.cw_mul(D, displacement), wp.cw_div(vec6(upper), metric + vec6(upper)))
 
 
 def make_solve_flow_rule(has_viscosity: bool = True, has_dilatancy: bool = True):
