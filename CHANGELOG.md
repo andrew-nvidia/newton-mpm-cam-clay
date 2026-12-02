@@ -2,6 +2,39 @@
 
 ## [Unreleased]
 
+### Added (fork: Modified Cam-Clay)
+
+These entries are the branch's changelog fragments (`changelog/+mpm-cam-clay-*.added.md`,
+`changelog/+mpm-node-inertia-floor-*.added.md`) as Towncrier renders them; upstream Newton adds them at release.
+Implementation notes: [`newton/_src/solvers/implicit_mpm/README.md`](newton/_src/solvers/implicit_mpm/README.md).
+
+- Add experimental Modified Cam-Clay plasticity to `SolverImplicitMPM`, a critical-state soil model whose strength follows the soil's state, so hardening, peak, softening and critical state come from a few physical parameters instead of a fixed Drucker–Prager friction:
+
+    - Select it with `SolverImplicitMPM.Config(constitutive_model="modified_cam_clay")` for every material particle in the solver; `"drucker_prager"` stays the default.
+    - Set per-particle `mpm:cam_clay_critical_state_ratio` (M), `mpm:cam_clay_compression_index` (lambda), `mpm:cam_clay_swelling_index` (kappa), `mpm:cam_clay_shear_modulus`, `mpm:cam_clay_initial_pressure`, `mpm:cam_clay_initial_preconsolidation_pressure` and `mpm:cam_clay_initial_specific_volume` in SI units; invalid or missing values raise when the solver binds them.
+    - Read the current cap and specific volume from the state attributes `mpm:cam_clay_preconsolidation_pressure` and `mpm:cam_clay_specific_volume`; `SolverImplicitMPM.reset()` restores the initial state.
+    - Elasticity is incremental with the bulk modulus `v p / kappa` frozen at the start of each step and a constant shear modulus; the yield surface is the associated Modified Cam-Clay ellipse, and the cap follows the volume law `d ln p_c = v / (lambda - kappa) d(-tr eps_p)`, hardened inside the local return under plastic compaction so one rheology solve per step leaves the stress on the hardened cap, and shrunk after the step under plastic dilation.
+    - Author it in USD with the scene token `newton:mpm:constitutiveModel` and the material properties `newton:mpm:camClay*`.
+    - The model requires a particle strain basis such as `"pic"`, a nonlinear final rheology solver, eager stepping (no CUDA graph capture), `critical_fraction=0`, `carry_residual_strain="none"` and `enable_compliance=True`, and raises otherwise.
+
+- Support GIMP integration (`integration_scheme="gimp"`) with the Modified Cam-Clay model in `SolverImplicitMPM`:
+
+    - Each quadrature point of a particle adds its share (overlap volume over particle volume) of the log volume change and plastic compression, and of the rotated stress, elastic deformation and plastic volume ratio; the particle's cap, specific volume and stress follow from these sums once per step.
+    - With PIC integration the share is one and results are unchanged.
+    - Use GIMP for undrained or volume-constrained problems: with PIC, the particles' own volume can drift from the volume of the material they represent, which lowers the Cam-Clay effective pressure and strength.
+
+- Add the per-particle `mpm:cam_clay_softening_factor` attribute (default `1`) to the Modified Cam-Clay model in `SolverImplicitMPM`:
+
+    - It multiplies the reduction of the preconsolidation pressure under plastic dilation, `d ln p_c = factor * v / (lambda - kappa) d(-tr eps_p)`; hardening under compaction is unchanged.
+    - The default of `1` is the volume law, so existing materials behave as before.
+    - Larger values let heavily overconsolidated soils soften towards the critical state faster than their compression slopes allow, following the separate softening rate of Gaume et al. (2018).
+
+- Add `SolverImplicitMPM.Config.min_node_fraction` (keyword-only, default `0`, off), a floor on the particle volume fraction that sets grid-node inertia:
+
+    - A velocity node whose particles fill less than the fraction of its support gets the mass of a node filled to it at the same density; nodes filled beyond it are unchanged.
+    - Nodes that hold a sliver of a particle, where a free surface crosses a grid plane next to a moving collider, otherwise have a very large inverse mass that can stall the implicit rheology solve and, with Modified Cam-Clay, leave invalid caps.
+    - A value of `0.02` removed these stalls in triaxial tests with a moving platen at no measurable cost.
+
 <!-- towncrier release notes start -->
 
 ## [1.8.0] - 2026-11-12

@@ -6,6 +6,27 @@
 
 # Newton
 
+> **About this fork.** This fork of [newton-physics/newton](https://github.com/newton-physics/newton) adds an
+> experimental **Modified Cam-Clay** soil model to the implicit MPM solver (`SolverImplicitMPM`). The changes are the
+> commits on this fork's `main` after upstream commit `31c3d9bb`
+> ([compare](https://github.com/andrew-nvidia/newton-mpm-cam-clay/compare/31c3d9bb...main)):
+>
+> - `SolverImplicitMPM.Config(constitutive_model="modified_cam_clay")`: a critical-state model whose strength follows
+>   the soil's state through the preconsolidation pressure, so hardening, peak, softening and critical state come from
+>   a few physical parameters (M, lambda, kappa, the initial cap and specific volume), set per particle as
+>   `mpm:cam_clay_*` attributes or in USD as `newton:mpm:camClay*`.
+> - The associated Cam-Clay return in the solver's Delassus metric, with the cap hardened inside the local return under
+>   compaction, so one rheology solve per step leaves the stress on the hardened cap.
+> - GIMP integration with Cam-Clay, which removes the particle-volume drift PIC shows in undrained tests.
+> - `mpm:cam_clay_softening_factor`, a separate softening rate under plastic dilation.
+> - `SolverImplicitMPM.Config.min_node_fraction`, a floor on grid-node inertia that stops the solve stalling at nearly
+>   empty nodes next to moving colliders.
+>
+> Implementation notes and the reasoning behind each change:
+> [`newton/_src/solvers/implicit_mpm/README.md`](newton/_src/solvers/implicit_mpm/README.md). Changelog: the fork
+> section at the top of [`CHANGELOG.md`](CHANGELOG.md). Validated against laboratory triaxial tests on Kaolin clay, dense
+> sand and a lunar regolith simulant. Experimental: parameters and solver support may change.
+
 Newton is a GPU-accelerated physics simulation engine built upon [NVIDIA Warp](https://github.com/NVIDIA/warp), specifically targeting roboticists and simulation researchers.
 
 Newton extends and generalizes Warp's ([deprecated](https://github.com/NVIDIA/warp/discussions/735)) `warp.sim` module, and integrates
