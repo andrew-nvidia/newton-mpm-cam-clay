@@ -377,6 +377,7 @@ class ImplicitMPMModel:
     def __init__(self, model: newton.Model, options: SolverImplicitMPM.Config):
         self.model = model
         self._options = options
+        self.use_cam_clay = options.constitutive_model == "modified_cam_clay"
 
         # Global options from SolverImplicitMPM.Config
         self.voxel_size = float(options.voxel_size)

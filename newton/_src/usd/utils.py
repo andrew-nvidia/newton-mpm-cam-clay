@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 
 AttributeAssignment = Model.AttributeAssignment
 AttributeFrequency = Model.AttributeFrequency
+MPM_CONSTITUTIVE_MODEL_ATTRIBUTE = "newton:mpm:constitutiveModel"
 
 if TYPE_CHECKING:
     from ..geometry.types import TetMesh
@@ -639,6 +640,10 @@ def get_custom_attribute_declarations(prim: Usd.Prim) -> dict[str, ModelBuilder.
 
     def is_schema_attribute(prim, attr_name: str) -> bool:
         """Check if attribute is defined by a registered schema."""
+        # Accept the experimental scene property before a schema package declares it.
+        if attr_name == MPM_CONSTITUTIVE_MODEL_ATTRIBUTE and has_applied_api_schema(prim, "NewtonMPMSceneAPI"):
+            return True
+
         # Check the prim's type schema
         prim_def = Usd.SchemaRegistry().FindConcretePrimDefinition(prim.GetTypeName())
         if prim_def and attr_name in prim_def.GetPropertyNames():

@@ -455,7 +455,9 @@ def update_particle_strains(
 
     yield_parameters_vec = get_yield_parameters(s.qp_index, material_parameters, particle_Jp_new, dt)
     stress_0 = fem.SymmetricTensorMapper.value_to_dof_3d(stress(s))
-    particle_stress_new = fem.SymmetricTensorMapper.dof_to_value_3d(project_stress(stress_0, yield_parameters_vec))
+    particle_stress_new = fem.SymmetricTensorMapper.dof_to_value_3d(
+        project_stress(stress_0, yield_parameters_vec, False)
+    )
 
     # elastic strain
     prev_strain = elastic_strain_prev[s.qp_index]

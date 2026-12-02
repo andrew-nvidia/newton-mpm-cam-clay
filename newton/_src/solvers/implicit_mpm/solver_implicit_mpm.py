@@ -30,6 +30,20 @@ from ...geometry.particle_surface import ParticleSurface
 from ...sim import ModelFlags, StateFlags
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
+from .cam_clay import (
+    MATERIAL_NAMES as CAM_CLAY_MATERIAL_NAMES,
+)
+from .cam_clay import (
+    cam_clay_compliance_form,
+    cam_clay_material,
+    cam_clay_strain_rhs,
+    cam_clay_yield_parameters,
+    prepare_cam_clay_state,
+    relax_cam_clay_cap,
+    reset_cam_clay_state,
+    update_cam_clay_history,
+    update_cam_clay_stress,
+)
 from .density_measurement import (
     critical_offset_values,
     deformed_particle_volumes,
@@ -64,7 +78,14 @@ from .rasterized_collisions import (
     stabilize_collider_velocity,
 )
 from .render_grains import sample_render_grains, update_render_grains
-from .solve_rheology import CollisionData, MomentumData, RheologyData, YieldParamVec, solve_rheology
+from .solve_rheology import (
+    _ITERATIVE_LINEAR_SOLVERS,
+    CollisionData,
+    MomentumData,
+    RheologyData,
+    YieldParamVec,
+    solve_rheology,
+)
 
 __all__ = ["SolverImplicitMPM"]
 
@@ -141,6 +162,9 @@ from .implicit_mpm_solver_kernels import (
     update_particle_strains,
     voxel_coordinates,
 )
+
+_CAM_CLAY_MAX_DELASSUS_SCALE = 1.0e-4
+"""Cap on the inertial Delassus scale [1/Pa] in Modified Cam-Clay solves (regularization 1e-6 1/Pa)."""
 
 
 def _as_2d_array(array, shape, dtype):
@@ -1305,6 +1329,21 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             without prior notice.
         """
 
+        constitutive_model: Literal["drucker_prager", "modified_cam_clay"] = dataclass_field(
+            default="drucker_prager", kw_only=True
+        )
+        """Constitutive model for all material particles in the solver.
+
+        Modified Cam-Clay uses rate-independent associated plasticity and
+        a constant shear modulus. Select a particle strain basis (such as
+        ``"pic"``) and PIC integration. It requires a nonlinear final
+        rheology solver and eager stepping.
+
+        .. experimental::
+
+            Modified Cam-Clay material parameters and solver support may change.
+        """
+
         @classmethod
         def create_from_usd(cls, scene_prim: Any) -> SolverImplicitMPM.Config:
             """Create a solver configuration from ``NewtonMPMSceneAPI``.
@@ -1387,6 +1426,14 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 if result not in allowed:
                     raise ValueError(f"{path}: {name} must be one of {sorted(allowed)}, got {result!r}.")
                 return result
+
+            value = authored(usd.MPM_CONSTITUTIVE_MODEL_ATTRIBUTE)
+            if value is not None:
+                config.constitutive_model = token(
+                    usd.MPM_CONSTITUTIVE_MODEL_ATTRIBUTE, value, {"drucker_prager", "modified_cam_clay"}
+                )
+                if config.constitutive_model == "modified_cam_clay":
+                    config.strain_basis = "pic"
 
             value = authored("newton:maxSolverIterations")
             if value is not None:
@@ -1570,6 +1617,16 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             - ``mpm:dilatancy``: Dilatancy factor for plasticity
             - ``mpm:viscosity``: Viscosity for plasticity [Pa·s]
 
+        Modified Cam-Clay parameters on Model (per-particle):
+
+            - ``mpm:cam_clay_critical_state_ratio``: Critical-state stress ratio, M.
+            - ``mpm:cam_clay_compression_index``: Normal consolidation slope in specific volume versus log pressure.
+            - ``mpm:cam_clay_swelling_index``: Elastic swelling slope in the same coordinates.
+            - ``mpm:cam_clay_shear_modulus``: Constant shear modulus [Pa].
+            - ``mpm:cam_clay_initial_pressure``: Initial isotropic mean effective pressure, compression positive [Pa].
+            - ``mpm:cam_clay_initial_preconsolidation_pressure``: Initial cap pressure [Pa].
+            - ``mpm:cam_clay_initial_specific_volume``: Initial total volume divided by solid volume.
+
         Attributes registered on Model (per-shape):
             - ``mpm:collider_adhesion``: Collider adhesion in Pa, used when the shape is a collider
               (see :meth:`setup_collider`)
@@ -1582,6 +1639,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             - ``mpm:particle_Jp``: Determinant of plastic deformation gradient
             - ``mpm:particle_stress``: Cauchy stress tensor [Pa]
             - ``mpm:particle_transform``: Overall deformation gradient for rendering
+            - ``mpm:cam_clay_preconsolidation_pressure``: Current Modified Cam-Clay cap pressure [Pa].
+            - ``mpm:cam_clay_specific_volume``: Current Modified Cam-Clay specific volume.
         """
         # Per-particle material parameters
         builder.add_custom_attribute(
@@ -1791,6 +1850,28 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 namespace="mpm",
             )
         )
+        for name in CAM_CLAY_MATERIAL_NAMES:
+            builder.add_custom_attribute(
+                newton.ModelBuilder.CustomAttribute(
+                    name=f"cam_clay_{name}",
+                    frequency=newton.Model.AttributeFrequency.PARTICLE,
+                    assignment=newton.Model.AttributeAssignment.MODEL,
+                    dtype=wp.float32,
+                    default=0.0,
+                    namespace="mpm",
+                )
+            )
+        for name in ("cam_clay_preconsolidation_pressure", "cam_clay_specific_volume"):
+            builder.add_custom_attribute(
+                newton.ModelBuilder.CustomAttribute(
+                    name=name,
+                    frequency=newton.Model.AttributeFrequency.PARTICLE,
+                    assignment=newton.Model.AttributeAssignment.STATE,
+                    dtype=wp.float32,
+                    default=0.0,
+                    namespace="mpm",
+                )
+            )
 
     _rheology_acceleration = "nesterov"
     """Acceleration of the rheology iterations, ``"nesterov"`` or ``"none"``, see ``solve_rheology``."""
@@ -1815,6 +1896,17 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         if self._initial_particle_count == 0:
             raise ValueError("SolverImplicitMPM requires at least one particle.")
+
+        if config.constitutive_model not in ("drucker_prager", "modified_cam_clay"):
+            raise ValueError(f"Invalid implicit MPM constitutive model: {config.constitutive_model!r}")
+        use_cam_clay = config.constitutive_model == "modified_cam_clay"
+        if use_cam_clay:
+            if not config.strain_basis.startswith("pic") or config.integration_scheme != "pic":
+                raise ValueError("Modified Cam-Clay requires a particle strain basis and PIC integration.")
+            if config.critical_fraction != 0.0 or config.carry_residual_strain != "none":
+                raise ValueError("Modified Cam-Clay requires critical_fraction=0 and carry_residual_strain='none'.")
+            if not config.enable_compliance:
+                raise ValueError("Modified Cam-Clay requires enable_compliance=True for its elasticity system.")
 
         self._separate_worlds = bool(config.separate_worlds and self._initial_world_count > 1)
         self._environment_count = self._initial_world_count if self._separate_worlds else 1
@@ -1849,6 +1941,9 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             self._particle_world_ranges = particle_world_ranges
 
         self._mpm_model = ImplicitMPMModel(model, config)
+        self._cam_clay_material = (
+            cam_clay_material(model, self._mpm_model.material_particle_flags) if use_cam_clay else None
+        )
 
         self.max_iterations = config.max_iterations
         self.tolerance = float(config.tolerance)
@@ -1906,6 +2001,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self._grid_accumulated_status = None
         self._grid_point_mask = None
         self.solver = _resolve_solver_spec(config.solver, self.velocity_basis)
+        if use_cam_clay and self.solver[-1] in _ITERATIVE_LINEAR_SOLVERS:
+            raise ValueError("Modified Cam-Clay requires a nonlinear final rheology solver.")
         self.coloring = any("gauss-seidel" in solver or "gs" in solver for solver in self.solver)
         self.apic = config.transfer_scheme == "apic"
         self.gimp = config.integration_scheme == "gimp"
@@ -2219,6 +2316,15 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 dtype=dtype,
                 device=device,
             )
+        if self._cam_clay_material is not None:
+            for name in ("cam_clay_preconsolidation_pressure", "cam_clay_specific_volume"):
+                self._validate_reset_array(
+                    getattr(state.mpm, name, None),
+                    name=f"mpm.{name}",
+                    shape=particle_shape,
+                    dtype=wp.float32,
+                    device=device,
+                )
 
         if self.model.body_count > 0:
             self._validate_reset_array(
@@ -2434,6 +2540,22 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         ],
                         device=self.model.device,
                     )
+                if self._cam_clay_material is not None:
+                    wp.launch(
+                        reset_cam_clay_state,
+                        dim=self.model.particle_count,
+                        inputs=[
+                            self._cam_clay_material,
+                            self._mpm_model.material_particle_flags,
+                            self.model.particle_world,
+                            world_mask,
+                            self._initial_world_count,
+                            state.mpm.particle_stress,
+                            state.mpm.cam_clay_preconsolidation_pressure,
+                            state.mpm.cam_clay_specific_volume,
+                        ],
+                        device=self.model.device,
+                    )
 
             self._last_step_data.save_collider_current_position(
                 state.body_q,
@@ -2477,6 +2599,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         self.validate_observables(observables, contacts)
         self._require_unreduced_contacts(contacts)
         model = self.model
+        if self._cam_clay_material is not None and model.device.is_capturing:
+            raise ValueError("Modified Cam-Clay requires eager stepping for cap convergence checks.")
 
         with wp.ScopedDevice(model.device):
             last_step_data = self._last_step_data
@@ -2514,8 +2638,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                         self.temporary_store,
                     )
             scratch = self._rebuild_scratchpad(pic)
-            self._step_impl(state_in, state_out, dt, pic, scratch)
-            scratch.release_temporaries()
+            try:
+                self._step_impl(state_in, state_out, dt, pic, scratch)
+            finally:
+                scratch.release_temporaries()
             if last_step_data.gimp_stress is not None:
                 last_step_data.gimp_warmstart_state = state_out
 
@@ -2550,6 +2676,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         if flags & (ModelFlags.MODEL_PROPERTIES | ModelFlags.PARTICLE_PROPERTIES):
             self._validate_particle_count()
             self._mpm_model.notify_particle_material_changed()
+            if self._cam_clay_material is not None:
+                self._cam_clay_material = cam_clay_material(self.model, self._mpm_model.material_particle_flags)
 
     @override
     def _non_graphable_model_flags(self) -> int:
@@ -3695,8 +3823,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         self._require_strain_space_fields(scratch, last_step_data)
 
-        # Build elasticity compliance matrix and right-hand-side
-        self._build_elasticity_system(state_in, dt, pic, scratch, inv_cell_volume)
+        if self._cam_clay_material is None:
+            self._build_elasticity_system(state_in, dt, pic, scratch, inv_cell_volume)
+        else:
+            # Modified Cam-Clay assembles its own pressure-dependent compliance in _solve_cam_clay.
+            self._has_compliance = True
 
         # Build strain matrix and offset, setup yield surface parameters
         self._build_plasticity_system(state_in, dt, pic, scratch, inv_cell_volume)
@@ -3704,9 +3835,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         # Solve implicit system
         self._load_warmstart(state_in, last_step_data, scratch, pic, inv_cell_volume)
 
-        # Solve implicit system
-        # Keep _solve_graph alive until end of function as destruction may cause sync point
-        _solve_graph = self._solve_rheology(scratch, rigidity_operator)
+        if self._cam_clay_material is None:
+            # Keep the graph alive until the end of the function to avoid a sync point.
+            _solve_graph = self._solve_rheology(scratch, rigidity_operator)
+        else:
+            self._solve_cam_clay(state_in, state_out, dt, pic, scratch, inv_cell_volume, rigidity_operator)
 
         self._save_for_next_warmstart(scratch, pic, last_step_data)
 
@@ -3715,6 +3848,159 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         # Save data for next step or further processing
         self._save_data(state_in, scratch, last_step_data, state_out)
+
+    def _solve_cam_clay(
+        self,
+        state_in: newton.State,
+        state_out: newton.State,
+        dt: float,
+        pic: fem.PicQuadrature,
+        scratch: ImplicitMPMScratchpad,
+        inv_cell_volume: float,
+        rigidity_operator: tuple[wps.BsrMatrix, wps.BsrMatrix, wps.BsrMatrix] | None,
+    ):
+        particle_flags = self._mpm_model.material_particle_flags
+        previous_stress = wp.empty_like(state_in.mpm.particle_stress)
+        previous_cap = wp.empty_like(state_in.mpm.cam_clay_preconsolidation_pressure)
+        previous_volume = wp.empty_like(state_in.mpm.cam_clay_specific_volume)
+        wp.launch(
+            prepare_cam_clay_state,
+            dim=self.model.particle_count,
+            inputs=[
+                self._cam_clay_material,
+                particle_flags,
+                state_in.mpm.particle_stress,
+                state_in.mpm.cam_clay_preconsolidation_pressure,
+                state_in.mpm.cam_clay_specific_volume,
+            ],
+            outputs=[previous_stress, previous_cap, previous_volume],
+        )
+        elasticity_values = {
+            "inv_cell_volume": inv_cell_volume,
+            "particle_flags": particle_flags,
+            "material": self._cam_clay_material,
+            "previous_stress": previous_stress,
+            "previous_volume": previous_volume,
+        }
+        fem.integrate(
+            cam_clay_strain_rhs,
+            quadrature=pic,
+            fields={"tau": scratch.sym_strain_test},
+            values=elasticity_values,
+            output=scratch.elastic_strain_delta_field.dof_values,
+            temporary_store=self.temporary_store,
+        )
+        fem.integrate(
+            cam_clay_compliance_form,
+            quadrature=pic,
+            fields={"tau": scratch.sym_strain_test, "sig": scratch.sym_strain_trial},
+            values=elasticity_values,
+            output=scratch.compliance_matrix,
+            temporary_store=self.temporary_store,
+            # The rheology kernels read the padded row counts reserved by allocate_temporaries.
+            bsr_options={"construction": "row_compress", "capacity": "reuse", "topology": "padded"},
+        )
+
+        # The rheology solve adds a proximal regularization of 1e-2 times the inertial Delassus scale
+        # dt^2 / (rho dx^2). Kinematic (zero-density) particles fall back to a unit density, where that
+        # term can exceed the Cam-Clay compliance and stall the iteration; cap it at 1e-6 1/Pa, the fixed
+        # regularization the model was validated with. Real soil densities stay far below the cap.
+        scale = scratch.delassus_scale.numpy()
+        if np.any(scale > _CAM_CLAY_MAX_DELASSUS_SCALE):
+            scratch.delassus_scale.assign(np.minimum(scale, _CAM_CLAY_MAX_DELASSUS_SCALE))
+
+        # Each cap iteration solves the same timestep, including the original
+        # momentum and contact data. The solve overwrites these buffers.
+        solve_inputs = (
+            scratch.velocity_field.dof_values,
+            scratch.elastic_strain_delta_field.dof_values,
+            scratch.stress_field.dof_values,
+            scratch.impulse_field.dof_values,
+            scratch.collider_velocity,
+        )
+        saved_inputs = [wp.clone(array) for array in solve_inputs]
+        trial_cap = wp.clone(previous_cap)
+        next_cap = wp.clone(previous_cap)
+        next_volume = wp.clone(previous_volume)
+        error = wp.zeros(1, dtype=float)
+        yield_field = scratch.strain_yield_parameters_field
+        node_indices = yield_field.space_partition.space_node_indices()
+
+        for iteration in range(32):
+            if iteration:
+                for array, saved in zip(solve_inputs, saved_inputs, strict=True):
+                    wp.copy(array, saved)
+            wp.launch(
+                cam_clay_yield_parameters,
+                dim=scratch.strain_node_count,
+                inputs=[
+                    node_indices,
+                    pic.cell_particle_indices,
+                    trial_cap,
+                    self._cam_clay_material,
+                    particle_flags,
+                ],
+                outputs=[yield_field.dof_values],
+            )
+            _solve_graph = self._solve_rheology(scratch, rigidity_operator)
+            error.zero_()
+            fem.interpolate(
+                update_cam_clay_history,
+                at=pic,
+                fields={
+                    "grid_velocity": scratch.velocity_field,
+                    "plastic_strain": scratch.plastic_strain_delta_field,
+                },
+                values={
+                    "dt": dt,
+                    "material": self._cam_clay_material,
+                    "particle_flags": particle_flags,
+                    "previous_cap": previous_cap,
+                    "previous_volume": previous_volume,
+                    "trial_cap": trial_cap,
+                    "next_cap": next_cap,
+                    "next_volume": next_volume,
+                    "error": error,
+                },
+                temporary_store=self.temporary_store,
+            )
+            cap_error = float(error.numpy()[0])
+            if cap_error <= 2.0e-6:
+                break
+            if cap_error >= 1.0e30 or not math.isfinite(cap_error):
+                raise RuntimeError("Modified Cam-Clay produced an invalid cap or specific volume. Reduce dt.")
+            wp.launch(
+                relax_cam_clay_cap, dim=self.model.particle_count, inputs=[self._cam_clay_material, trial_cap, next_cap]
+            )
+        else:
+            raise RuntimeError("Modified Cam-Clay cap iteration did not converge. Reduce dt.")
+
+        # Publish the cap used in the converged solve so stress and yield
+        # surface agree up to the local projection precision.
+        wp.copy(state_out.mpm.cam_clay_preconsolidation_pressure, trial_cap)
+        wp.copy(state_out.mpm.cam_clay_specific_volume, next_volume)
+        wp.copy(state_out.mpm.particle_stress, previous_stress)
+        if state_out is not state_in:
+            state_out.mpm.particle_elastic_strain.assign(state_in.mpm.particle_elastic_strain)
+            state_out.mpm.particle_Jp.assign(state_in.mpm.particle_Jp)
+        fem.interpolate(
+            update_cam_clay_stress,
+            at=pic,
+            fields={
+                "grid_velocity": scratch.velocity_field,
+                "grid_stress": scratch.stress_field,
+                "grid_elastic_strain": scratch.elastic_strain_delta_field,
+                "grid_plastic_strain": scratch.plastic_strain_delta_field,
+            },
+            values={
+                "dt": dt,
+                "particle_flags": particle_flags,
+                "stress": state_out.mpm.particle_stress,
+                "elastic_deformation": state_out.mpm.particle_elastic_strain,
+                "plastic_volume_ratio": state_out.mpm.particle_Jp,
+            },
+            temporary_store=self.temporary_store,
+        )
 
     def _compute_unconstrained_velocity(
         self,
@@ -4293,6 +4579,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         scratch.strain_basis_transform, scratch.strain_stress_transform = self._build_strain_basis_transform(
             pic, scratch, inv_cell_volume
         )
+        if self._cam_clay_material is not None:
+            return
         with self._timer("Interpolated yield parameters"):
             integrand = integrate_yield_parameters
             fields = {"u": scratch.strain_yield_parameters_test}
@@ -4713,6 +5001,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 strain_environment_offsets=scratch.strain_environment_offsets,
                 has_viscosity=True,
                 has_dilatancy=True,
+                use_cam_clay=self._cam_clay_material is not None,
                 strain_velocity_node_count=-1 if self._separate_worlds else self._velocity_nodes_per_strain_sample,
                 strain_nodes_per_cell=(
                     scratch.strain_nodes_per_element
@@ -4809,61 +5098,63 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         mpm_model = self._mpm_model
 
         # Particle strains always evolve: the hardening law and the stress warm start read them,
-        # and the material parameters that select them may change at runtime.
-        with self._timer("Particle strain update"):
-            # Update particle elastic strain from grid strain delta
+        # and the material parameters that select them may change at runtime. Modified Cam-Clay
+        # updates its particle stress and strains in _solve_cam_clay.
+        if self._cam_clay_material is None:
+            with self._timer("Particle strain update"):
+                # Update particle elastic strain from grid strain delta
 
-            if state_in is state_out:
-                elastic_strain_prev = wp.clone(state_in.mpm.particle_elastic_strain)
-                particle_Jp_prev = wp.clone(state_in.mpm.particle_Jp)
-            else:
-                elastic_strain_prev = state_in.mpm.particle_elastic_strain
-                particle_Jp_prev = state_in.mpm.particle_Jp
+                if state_in is state_out:
+                    elastic_strain_prev = wp.clone(state_in.mpm.particle_elastic_strain)
+                    particle_Jp_prev = wp.clone(state_in.mpm.particle_Jp)
+                else:
+                    elastic_strain_prev = state_in.mpm.particle_elastic_strain
+                    particle_Jp_prev = state_in.mpm.particle_Jp
 
-            # In place, the copy for skipped particles is a no-op, so no clone is needed for stress
-            for previous, values in (
-                (particle_Jp_prev, state_out.mpm.particle_Jp),
-                (state_in.mpm.particle_stress, state_out.mpm.particle_stress),
-                (elastic_strain_prev, state_out.mpm.particle_elastic_strain),
-            ):
-                wp.launch(
-                    reset_particle_values,
-                    dim=model.particle_count,
-                    inputs=[
-                        scratch.particle_cells,
-                        mpm_model.material_particle_flags,
-                        mpm_model.particle_density,
-                        True,
-                        previous,
-                        values,
-                    ],
+                # In place, the copy for skipped particles is a no-op, so no clone is needed for stress
+                for previous, values in (
+                    (particle_Jp_prev, state_out.mpm.particle_Jp),
+                    (state_in.mpm.particle_stress, state_out.mpm.particle_stress),
+                    (elastic_strain_prev, state_out.mpm.particle_elastic_strain),
+                ):
+                    wp.launch(
+                        reset_particle_values,
+                        dim=model.particle_count,
+                        inputs=[
+                            scratch.particle_cells,
+                            mpm_model.material_particle_flags,
+                            mpm_model.particle_density,
+                            True,
+                            previous,
+                            values,
+                        ],
+                    )
+
+                fem.interpolate(
+                    update_particle_strains,
+                    at=pic,
+                    values={
+                        "dt": dt,
+                        "kinematic_elastic_strain": self.carry_residual_strain == "sampled",
+                        "enable_compliance": mpm_model.enable_compliance,
+                        "particle_flags": mpm_model.material_particle_flags,
+                        "particle_density": mpm_model.particle_density,
+                        "particle_volume": mpm_model.material_particle_volume,
+                        "elastic_strain_prev": elastic_strain_prev,
+                        "elastic_strain": state_out.mpm.particle_elastic_strain,
+                        "particle_stress": state_out.mpm.particle_stress,
+                        "particle_Jp_prev": particle_Jp_prev,
+                        "particle_Jp": state_out.mpm.particle_Jp,
+                        "material_parameters": mpm_model.material_parameters,
+                    },
+                    fields={
+                        "grid_vel": scratch.velocity_field,
+                        "plastic_strain_delta": scratch.plastic_strain_delta_field,
+                        "elastic_strain_delta": scratch.elastic_strain_delta_field,
+                        "stress": scratch.stress_field,
+                    },
+                    temporary_store=self.temporary_store,
                 )
-
-            fem.interpolate(
-                update_particle_strains,
-                at=pic,
-                values={
-                    "dt": dt,
-                    "kinematic_elastic_strain": self.carry_residual_strain == "sampled",
-                    "enable_compliance": mpm_model.enable_compliance,
-                    "particle_flags": mpm_model.material_particle_flags,
-                    "particle_density": mpm_model.particle_density,
-                    "particle_volume": mpm_model.material_particle_volume,
-                    "elastic_strain_prev": elastic_strain_prev,
-                    "elastic_strain": state_out.mpm.particle_elastic_strain,
-                    "particle_stress": state_out.mpm.particle_stress,
-                    "particle_Jp_prev": particle_Jp_prev,
-                    "particle_Jp": state_out.mpm.particle_Jp,
-                    "material_parameters": mpm_model.material_parameters,
-                },
-                fields={
-                    "grid_vel": scratch.velocity_field,
-                    "plastic_strain_delta": scratch.plastic_strain_delta_field,
-                    "elastic_strain_delta": scratch.elastic_strain_delta_field,
-                    "stress": scratch.stress_field,
-                },
-                temporary_store=self.temporary_store,
-            )
 
         # (A)PIC advection
         with self._timer("Advection"):

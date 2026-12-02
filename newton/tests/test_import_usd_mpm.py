@@ -781,6 +781,78 @@ class TestImportUsdMPM(unittest.TestCase):
 
         self.assertAlmostEqual(float(model.state().mpm.particle_Jp.numpy()[0]), 0.9)
 
+    def test_imports_modified_cam_clay(self):
+        """Resolve the scene selector, material units, and initialized particle history."""
+        from pxr import Gf, Sdf, UsdGeom, UsdPhysics
+
+        stage, scene = self._stage()
+        UsdGeom.SetStageMetersPerUnit(stage, 0.1)
+        UsdPhysics.SetStageKilogramsPerUnit(stage, 0.001)
+        selector = scene.CreateAttribute("newton:mpm:constitutiveModel", Sdf.ValueTypeNames.Token)
+        selector.Set("modified_cam_clay")
+        points = self._points(stage, "/World/Clay", [Gf.Vec3f(0.5)], widths=[0.6])
+        values = {
+            "CriticalStateRatio": (1.02, "critical_state_ratio", 1.02),
+            "CompressionIndex": (0.20, "compression_index", 0.20),
+            "SwellingIndex": (0.05, "swelling_index", 0.05),
+            "ShearModulus": (25.0e6, "shear_modulus", 250_000.0),
+            "InitialPressure": (500_000.0, "initial_pressure", 5_000.0),
+            "InitialPreconsolidationPressure": (800_000.0, "initial_preconsolidation_pressure", 8_000.0),
+            "InitialSpecificVolume": (2.9, "initial_specific_volume", 2.9),
+        }
+        material = self._material(
+            stage,
+            "/World/Material",
+            **{f"newton:mpm:camClay{name}": value for name, (value, _, _) in values.items()},
+        )
+        self._bind(points, material)
+        builder = newton.ModelBuilder()
+        builder.add_usd(stage, load_visual_shapes=False)
+        model = builder.finalize(device="cpu")
+        for _, name, expected in values.values():
+            np.testing.assert_allclose(getattr(model.mpm, f"cam_clay_{name}").numpy(), expected, rtol=1.0e-6)
+
+        config = SolverImplicitMPM.Config.create_from_usd(scene)
+        self.assertEqual(config.constitutive_model, "modified_cam_clay")
+        self.assertEqual(config.strain_basis, "pic")
+        native_builder = newton.ModelBuilder(gravity=builder.gravity)
+        SolverImplicitMPM.register_custom_attributes(native_builder)
+        native_builder.add_particle(
+            wp.vec3(model.particle_q.numpy()[0]),
+            wp.vec3(0.0),
+            float(model.particle_mass.numpy()[0]),
+            radius=float(model.particle_radius.numpy()[0]),
+            custom_attributes={f"mpm:cam_clay_{name}": expected for _, name, expected in values.values()},
+        )
+        native_model = native_builder.finalize(device="cpu")
+        config.grid_type = "dense"
+        histories = []
+        for candidate in (model, native_model):
+            with wp.ScopedDevice("cpu"):
+                solver = SolverImplicitMPM(candidate, config)
+                state = candidate.state()
+                solver.reset(state)
+                np.testing.assert_array_equal(state.mpm.particle_stress.numpy()[0], np.eye(3) * 5_000.0)
+                np.testing.assert_array_equal(state.mpm.cam_clay_preconsolidation_pressure.numpy(), 8_000.0)
+                np.testing.assert_allclose(state.mpm.cam_clay_specific_volume.numpy(), 2.9)
+                solver.step(state, state, None, None, 1.0e-4)
+                histories.append(
+                    (
+                        state.mpm.particle_stress.numpy().copy(),
+                        state.mpm.cam_clay_preconsolidation_pressure.numpy().copy(),
+                        state.mpm.cam_clay_specific_volume.numpy().copy(),
+                    )
+                )
+        for imported, native in zip(*histories, strict=True):
+            np.testing.assert_allclose(imported, native, atol=0.001, rtol=1.0e-6)
+
+        selector.Set("cam_clay")
+        with self.assertRaisesRegex(ValueError, "constitutiveModel"):
+            SolverImplicitMPM.Config.create_from_usd(scene)
+        self._author_float(material.GetPrim(), "newton:mpm:camClaySwellingIndex", 0.3)
+        with self.assertRaisesRegex(ValueError, "swelling index"):
+            newton.ModelBuilder().add_usd(stage, load_visual_shapes=False)
+
     def test_validates_particle_array_lengths_before_mutation(self):
         """Reject malformed particle arrays before adding any particles."""
         from pxr import Gf, UsdGeom

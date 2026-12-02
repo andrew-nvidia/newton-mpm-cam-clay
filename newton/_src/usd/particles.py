@@ -34,6 +34,13 @@ _MATERIAL_ATTRIBUTES = {
     "newton:mpm:softeningRate": ("mpm:softening_rate", "dimensionless"),
     "newton:mpm:dilatancy": ("mpm:dilatancy", "dimensionless"),
     "newton:mpm:initialPlasticVolumeStrain": ("mpm:particle_Jp", "dimensionless"),
+    "newton:mpm:camClayCriticalStateRatio": ("mpm:cam_clay_critical_state_ratio", "dimensionless"),
+    "newton:mpm:camClayCompressionIndex": ("mpm:cam_clay_compression_index", "dimensionless"),
+    "newton:mpm:camClaySwellingIndex": ("mpm:cam_clay_swelling_index", "dimensionless"),
+    "newton:mpm:camClayShearModulus": ("mpm:cam_clay_shear_modulus", "pressure"),
+    "newton:mpm:camClayInitialPressure": ("mpm:cam_clay_initial_pressure", "pressure"),
+    "newton:mpm:camClayInitialPreconsolidationPressure": ("mpm:cam_clay_initial_preconsolidation_pressure", "pressure"),
+    "newton:mpm:camClayInitialSpecificVolume": ("mpm:cam_clay_initial_specific_volume", "dimensionless"),
 }
 
 _STANDARD_ELASTIC_ATTRIBUTES = {
@@ -278,6 +285,18 @@ def _read_material_prim(
     for name, value in values.items():
         if name != "mpm:poisson_ratio" and value < 0.0:
             raise ValueError(f"{material_path}: {sources[name]} must be non-negative, got {value}.")
+        if name.startswith("mpm:cam_clay_"):
+            lower_bound = 1.0 if name == "mpm:cam_clay_initial_specific_volume" else 0.0
+            if value <= lower_bound:
+                raise ValueError(f"{material_path}: {sources[name]} must be greater than {lower_bound}, got {value}.")
+    compression_index = values.get("mpm:cam_clay_compression_index")
+    swelling_index = values.get("mpm:cam_clay_swelling_index")
+    if compression_index is not None and swelling_index is not None and swelling_index >= compression_index:
+        raise ValueError(f"{material_path}: the Cam-Clay swelling index must be smaller than the compression index.")
+    initial_pressure = values.get("mpm:cam_clay_initial_pressure")
+    initial_cap = values.get("mpm:cam_clay_initial_preconsolidation_pressure")
+    if initial_pressure is not None and initial_cap is not None and initial_pressure > initial_cap:
+        raise ValueError(f"{material_path}: the Cam-Clay initial pressure cannot exceed the preconsolidation pressure.")
     young_modulus = values.get("mpm:young_modulus")
     for name in ("mpm:tensile_yield_ratio", "mpm:dilatancy"):
         value = values.get(name)

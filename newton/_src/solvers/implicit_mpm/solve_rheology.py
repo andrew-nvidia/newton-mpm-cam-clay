@@ -657,6 +657,7 @@ class RheologyData:
 
     has_viscosity: bool = False
     has_dilatancy: bool = False
+    use_cam_clay: bool = False
     strain_velocity_node_count: int = -1
     strain_nodes_per_cell: int = 0
     include_unconverged_strain: bool = False
@@ -833,6 +834,7 @@ class _DelassusOperator:
                 self.rheology.elastic_strain_delta,
                 self.rheology.stress,
                 self.rheology.yield_params,
+                self.rheology.use_cam_clay,
             ],
         )
 
@@ -909,6 +911,7 @@ class _DelassusOperator:
                 self.rheology.stress,
                 self.momentum.velocity,
                 self.rheology.include_unconverged_strain,
+                self.rheology.use_cam_clay,
             ],
             outputs=[
                 self.rheology.elastic_strain_delta,
@@ -1145,6 +1148,7 @@ class _RheologySolver:
         kernel = make_gs_solve_kernel(
             has_viscosity=self.rheology.has_viscosity,
             has_dilatancy=self.rheology.has_dilatancy,
+            use_cam_clay=self.rheology.use_cam_clay,
             has_compliance_mat=has_compliance,
             strain_velocity_node_count=self.rheology.strain_velocity_node_count,
             strain_nodes_per_cell=self.rheology.strain_nodes_per_cell,
@@ -1600,6 +1604,7 @@ class _JacobiSolver(_RheologySolver):
         jacobi_kernel = make_jacobi_solve_kernel(
             has_viscosity=self.rheology.has_viscosity,
             has_dilatancy=self.rheology.has_dilatancy,
+            use_cam_clay=self.rheology.use_cam_clay,
             has_compliance_mat=has_compliance,
             strain_velocity_node_count=self.rheology.strain_velocity_node_count,
         )
@@ -2543,6 +2548,13 @@ def solve_rheology(
     if nesterov is not None:
         nesterov.release()
 
+    converged = True
+    if rheology.use_cam_clay:
+        host_scale = tolerance_scale if rheology.strain_environment_offsets is None else tolerance_scale.numpy()
+        residual = rheology_solver.eval_residual().numpy()
+        l2, linf = _nonlinear_solver_result_norms(residual, host_scale)
+        converged = l2 < tolerance and linf < tolerance
+
     # release temporary storage
     rheology_solver.release()
     contact_solver.release()
@@ -2553,5 +2565,7 @@ def solve_rheology(
 
     delassus_operator.postprocess_stress_and_strain()
     delassus_operator.release()
+    if not converged:
+        raise RuntimeError("Modified Cam-Clay grid solve did not converge. Increase max_iterations or reduce dt.")
 
     return solve_graph

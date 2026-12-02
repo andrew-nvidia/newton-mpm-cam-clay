@@ -1,0 +1,8 @@
+Add experimental Modified Cam-Clay plasticity to `SolverImplicitMPM`, a critical-state soil model whose strength follows the soil's state, so hardening, peak, softening and critical state come from a few physical parameters instead of a fixed Drucker–Prager friction:
+
+  - Select it with `SolverImplicitMPM.Config(constitutive_model="modified_cam_clay")` for every material particle in the solver; `"drucker_prager"` stays the default.
+  - Set per-particle `mpm:cam_clay_critical_state_ratio` (M), `mpm:cam_clay_compression_index` (lambda), `mpm:cam_clay_swelling_index` (kappa), `mpm:cam_clay_shear_modulus`, `mpm:cam_clay_initial_pressure`, `mpm:cam_clay_initial_preconsolidation_pressure` and `mpm:cam_clay_initial_specific_volume` in SI units; invalid or missing values raise when the solver binds them.
+  - Read the current cap and specific volume from the state attributes `mpm:cam_clay_preconsolidation_pressure` and `mpm:cam_clay_specific_volume`; `SolverImplicitMPM.reset()` restores the initial state.
+  - Elasticity is incremental with the bulk modulus `v p / kappa` frozen at the start of each step and a constant shear modulus; the yield surface is the associated Modified Cam-Clay ellipse, and the cap follows the volume law `d ln p_c = v / (lambda - kappa) d(-tr eps_p)`.
+  - Author it in USD with the scene token `newton:mpm:constitutiveModel` and the material properties `newton:mpm:camClay*`.
+  - The model requires a particle strain basis such as `"pic"`, PIC integration, a nonlinear final rheology solver, eager stepping (no CUDA graph capture), `critical_fraction=0`, `carry_residual_strain="none"` and `enable_compliance=True`, and raises otherwise.

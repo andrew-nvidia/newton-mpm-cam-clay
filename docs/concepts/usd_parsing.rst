@@ -145,6 +145,48 @@ The authored workflow is demonstrated by
 ``python -m newton.examples mpm_granular --from-usd`` and
 ``newton/examples/assets/mpm_sand.usda``.
 
+Modified Cam-Clay materials
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. experimental::
+
+   Modified Cam-Clay material authoring and solver support may change.
+
+Set the token property ``newton:mpm:constitutiveModel`` to
+``modified_cam_clay`` on the owner scene with ``NewtonMPMSceneAPI``.
+The importer defaults this mode to the particle strain basis. On the bound
+material with ``NewtonMPMMaterialAPI``, author the following float properties.
+Use custom attributes for these properties and the scene token with the
+current Newton USD schema package.
+
+.. list-table::
+   :header-rows: 1
+
+   * - Property under ``newton:mpm:``
+     - Value
+   * - ``camClayCriticalStateRatio``
+     - Critical-state slope :math:`M=q/p`.
+   * - ``camClayCompressionIndex``, ``camClaySwellingIndex``
+     - Positive consolidation and swelling slopes in specific volume
+       versus natural log pressure. The compression index must be larger.
+   * - ``camClayShearModulus``
+     - Constant shear modulus in stage pressure units.
+   * - ``camClayInitialPressure``, ``camClayInitialPreconsolidationPressure``
+     - Positive initial isotropic effective pressure and cap pressure in
+       stage pressure units. The initial pressure must lie at or below the cap.
+   * - ``camClayInitialSpecificVolume``
+     - Ratio of total volume to solid volume, greater than one.
+
+In Python, select ``SolverImplicitMPM.Config(constitutive_model="modified_cam_clay",
+strain_basis="pic")`` and pass the corresponding ``mpm:cam_clay_*``
+attributes to the builder in SI units. The first step initializes fresh
+particle histories from the material, and :meth:`~newton.solvers.SolverImplicitMPM.reset`
+restores the same initial state. The model uses compression-positive
+effective stress, PIC integration, and a nonlinear final rheology solve.
+The pressure-dependent bulk modulus is frozen at the start of each step.
+Cap convergence is checked during eager stepping. The model uses
+``critical_fraction=0`` and ``carry_residual_strain="none"``.
+
 Mapping loaded vertices to authored points
 ------------------------------------------
 

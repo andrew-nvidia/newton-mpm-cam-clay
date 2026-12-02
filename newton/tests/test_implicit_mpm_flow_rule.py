@@ -460,7 +460,7 @@ def test_flow_rule_camclay_sliding(test, device):
 
 
 def test_flow_rule_camclay_normal_clamping(test, device):
-    """Large normal b pushes past cam-clay yield pressure bounds."""
+    """Return hydrostatic trials to the tensile and compressive endpoints."""
     D = np.full(6, 1.0, dtype=np.float32)
     b = np.array([-500.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
     r = np.zeros(6, dtype=np.float32)
@@ -473,6 +473,12 @@ def test_flow_rule_camclay_normal_clamping(test, device):
     ps = np.sqrt(3.0 / 2.0)
     pmax = 100.0 * ps
     test.assertLessEqual(r_out[0], pmax + 1e-2, "Cam-clay: r_N should be clamped to pmax")
+
+    yp = _make_yield_params(friction=0.5, yield_pressure=100.0, dilatancy=1.0)
+    for load, pressure in ((b, pmax), (-b, 0.0)):
+        u = _run_camclay(D, load, r, yp, device)
+        stress = (u - load) / D
+        np.testing.assert_allclose(stress, [pressure, 0.0, 0.0, 0.0, 0.0, 0.0], atol=1.0e-4)
 
 
 def test_flow_rule_camclay_anisotropic(test, device):

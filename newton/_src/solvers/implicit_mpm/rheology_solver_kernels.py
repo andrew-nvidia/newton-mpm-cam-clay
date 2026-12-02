@@ -24,9 +24,6 @@ _SLIDING_NEWTON_TOL = wp.constant(1.0e-7)
 """Tolerance for the Newton method to solve for the sliding velocity"""
 
 
-_USE_CAM_CLAY = wp.constant(False)
-"""Use Modified Cam-Clay flow rule instead of the piecewise-linear anisotropic one. Development toggle for experimentation."""
-
 _ISOTROPIC_LOCAL_LHS = wp.constant(False)
 """Use isotropic local left-hand side instead of anisotropic. Cheaper local solver but slower convergence. Development toggle for experimentation."""
 
@@ -284,6 +281,7 @@ def preprocess_stress_and_strain(
     strain_rhs: wp.array[vec6],
     stress: wp.array[vec6],
     yield_stress: wp.array[YieldParamVec],
+    use_cam_clay: bool,
 ):
     """Prepare stress and strain for the rheology solve.
 
@@ -309,7 +307,7 @@ def preprocess_stress_and_strain(
         yield_stress[tau_i] = yield_params
 
     sig = stress[tau_i]
-    stress[tau_i] = project_stress(sig, yield_params)
+    stress[tau_i] = project_stress(sig, yield_params, use_cam_clay)
 
 
 @wp.kernel
@@ -330,6 +328,7 @@ def postprocess_stress_and_strain(
     stress: wp.array[vec6],
     velocity: wp.array[wp.vec3],
     include_unconverged_strain: bool,
+    use_cam_clay: bool,
     elastic_strain: wp.array[vec6],
     plastic_strain: wp.array[vec6],
 ):
@@ -372,9 +371,13 @@ def postprocess_stress_and_strain(
     loc_stress = _world_to_local(stress[tau_i], rot)
 
     yp = yield_params[tau_i]
-    loc_plastic_strain_new = wp.static(make_solve_flow_rule())(
-        diag, loc_plastic_strain - wp.cw_mul(loc_stress, diag), loc_stress, yp, strain_node_volume[tau_i]
-    )
+    flow_rhs = loc_plastic_strain - wp.cw_mul(loc_stress, diag)
+    if use_cam_clay:
+        loc_plastic_strain_new = solve_flow_rule_camclay(diag, flow_rhs, loc_stress, yp)
+    else:
+        loc_plastic_strain_new = wp.static(make_solve_flow_rule())(
+            diag, flow_rhs, loc_stress, yp, strain_node_volume[tau_i]
+        )
     world_plastic_strain_new = _local_to_world(loc_plastic_strain_new, rot) - offset_strain
 
     if include_unconverged_strain:
@@ -601,8 +604,8 @@ def solve_flow_rule_camclay(
     return -wp.cw_mul(wp.cw_mul(D, displacement), wp.cw_div(vec6(upper), metric + vec6(upper)))
 
 
-def make_solve_flow_rule(has_viscosity: bool = True, has_dilatancy: bool = True):
-    key = (has_viscosity, has_dilatancy)
+def make_solve_flow_rule(has_viscosity: bool = True, has_dilatancy: bool = True, use_cam_clay: bool = False):
+    key = (has_viscosity, has_dilatancy, use_cam_clay)
 
     @fem.cache.dynamic_func(suffix=key)
     def solve_flow_rule_aniso_impl(
@@ -612,6 +615,9 @@ def make_solve_flow_rule(has_viscosity: bool = True, has_dilatancy: bool = True)
         yield_params: YieldParamVec,
         strain_node_volume: float,
     ):
+        if wp.static(use_cam_clay):
+            return solve_flow_rule_camclay(D, b, r_guess, yield_params)
+
         if wp.static(has_dilatancy):
             dilatancy = get_dilatancy(yield_params)
         else:
@@ -623,9 +629,6 @@ def make_solve_flow_rule(has_viscosity: bool = True, has_dilatancy: bool = True)
                 D_visc = vec6(1.0) + get_viscosity(yield_params) / strain_node_volume * D
                 D = wp.cw_div(D, D_visc)
                 b = wp.cw_div(b, D_visc)
-
-        if wp.static(_USE_CAM_CLAY):
-            return solve_flow_rule_camclay(D, b, r_guess, yield_params)
 
         r_0 = -wp.cw_div(b, D)
         r_N0 = r_0[0]
@@ -674,6 +677,7 @@ def make_solve_flow_rule(has_viscosity: bool = True, has_dilatancy: bool = True)
 def project_stress(
     r: vec6,
     yield_params: YieldParamVec,
+    use_cam_clay: bool,
 ):
     """Projects a stress vector onto the yield surface (non-orthogonally)."""
 
@@ -681,7 +685,7 @@ def project_stress(
     r_T = r
     r_T[0] = 0.0
 
-    if wp.static(_USE_CAM_CLAY):
+    if use_cam_clay:
         ys, _dys, pmin, pmax = shear_yield_stress_camclay(yield_params, r_N)
     else:
         ys, _dys, pmin, pmax = shear_yield_stress(yield_params, r_N)
@@ -885,14 +889,16 @@ def make_compute_local_strain(has_compliance_mat: bool = True, strain_velocity_n
     return compute_local_strain_impl
 
 
-def make_solve_local_stress(has_viscosity: bool, has_dilatancy: bool, has_rotation: bool = not _ISOTROPIC_LOCAL_LHS):
+def make_solve_local_stress(
+    has_viscosity: bool, has_dilatancy: bool, has_rotation: bool = not _ISOTROPIC_LOCAL_LHS, use_cam_clay: bool = False
+):
     """Return a specialized Warp func that applies the local stress projection for one strain node.
 
     Optionally rotates strain and stress into the Delassus eigenbasis before solving
-    and back to world space on return. Each unique ``(has_viscosity, has_dilatancy,
-    has_rotation)`` combination is compiled once and cached.
+    and back to world space on return. The feature flags and constitutive law
+    select a separately compiled and cached function.
     """
-    key = (has_viscosity, has_dilatancy, has_rotation)
+    key = (has_viscosity, has_dilatancy, has_rotation, use_cam_clay)
 
     @fem.cache.dynamic_func(suffix=key)
     def solve_local_stress_impl(
@@ -913,7 +919,7 @@ def make_solve_local_stress(has_viscosity: bool, has_dilatancy: bool, has_rotati
             local_strain = strain_rhs
             local_stress = cur_stress[tau_i]
 
-        tau_new = wp.static(make_solve_flow_rule(has_viscosity, has_dilatancy))(
+        tau_new = wp.static(make_solve_flow_rule(has_viscosity, has_dilatancy, use_cam_clay))(
             D,
             local_strain - wp.cw_mul(local_stress, D),
             local_stress,
@@ -937,6 +943,7 @@ def make_jacobi_solve_kernel(
     has_compliance_mat: bool,
     strain_velocity_node_count: int = -1,
     has_rotation: bool = not _ISOTROPIC_LOCAL_LHS,
+    use_cam_clay: bool = False,
 ):
     """Return a Jacobi-style per-node stress solve kernel specialized for the given feature flags.
 
@@ -944,7 +951,7 @@ def make_jacobi_solve_kernel(
     via :func:`fem.cache.dynamic_kernel`.
     """
 
-    key = (has_viscosity, has_dilatancy, has_compliance_mat, has_rotation, strain_velocity_node_count)
+    key = (has_viscosity, has_dilatancy, has_compliance_mat, has_rotation, strain_velocity_node_count, use_cam_clay)
 
     @fem.cache.dynamic_kernel(suffix=key, kernel_options={"fast_math": True})
     def jacobi_solve_kernel_impl(
@@ -985,7 +992,9 @@ def make_jacobi_solve_kernel(
             local_stress,
         )
 
-        delta_correction[tau_i] = wp.static(make_solve_local_stress(has_viscosity, has_dilatancy, has_rotation))(
+        delta_correction[tau_i] = wp.static(
+            make_solve_local_stress(has_viscosity, has_dilatancy, has_rotation, use_cam_clay)
+        )(
             tau_i,
             local_strain,
             yield_params,
@@ -1118,6 +1127,7 @@ def make_solve_strain_rows(
     cache_cell_velocity: bool,
     batched: bool,
     max_entries: int,
+    use_cam_clay: bool,
 ):
     """Share the local stress solve and velocity updates across all GS layouts."""
     key = (
@@ -1128,6 +1138,7 @@ def make_solve_strain_rows(
         cache_cell_velocity,
         batched,
         max_entries,
+        use_cam_clay,
     )
 
     @fem.cache.dynamic_func(suffix=key, allow_overloads=True)
@@ -1189,7 +1200,7 @@ def make_solve_strain_rows(
                     compliance_offsets[tau_i], compliance_row_end(compliance_offsets, compliance_row_counts, tau_i)
                 ):
                     tau += compliance_values[b] @ stress[compliance_columns[b]]
-            ds = wp.static(make_solve_local_stress(has_viscosity, has_dilatancy, has_rotation))(
+            ds = wp.static(make_solve_local_stress(has_viscosity, has_dilatancy, has_rotation, use_cam_clay))(
                 tau_i, tau, yield_params, strain_node_volume, diagonal, rotation, stress
             )
             # Batched compliant solves read frozen stresses and commit them in a separate kernel.
@@ -1235,6 +1246,7 @@ def make_gs_solve_kernel(
     max_entries: int = -1,
     cache_cell_velocity: bool = True,
     colored_contact_nodes: int = 0,
+    use_cam_clay: bool = False,
 ):
     """Specialize one GS kernel for BSR/SoA storage and colored/batched updates.
 
@@ -1258,6 +1270,7 @@ def make_gs_solve_kernel(
         cache_cell_velocity,
         colored_contact_nodes,
         strain_nodes_per_cell if colored_contact_nodes > 0 else 0,
+        use_cam_clay,
     )
     solve_rows = make_solve_strain_rows(
         has_viscosity,
@@ -1267,6 +1280,7 @@ def make_gs_solve_kernel(
         cache_cell_velocity,
         batched,
         max_entries,
+        use_cam_clay,
     )
 
     solve_contacts = make_solve_colored_cell_contacts(colored_contact_nodes) if colored_contact_nodes > 0 else None
