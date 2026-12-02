@@ -187,6 +187,10 @@ The pressure-dependent bulk modulus is frozen at the start of each step.
 Each step checks the updated caps and specific volumes on the host, so
 stepping must be eager (no CUDA graph capture). The model uses
 ``critical_fraction=0`` and ``carry_residual_strain="none"``.
+The optional per-particle ``mpm:cam_clay_softening_factor`` (Python only,
+default 1) scales how fast the cap shrinks under plastic dilation, so
+overconsolidated soils can soften towards the critical state faster than
+the volume law allows.
 
 Mapping loaded vertices to authored points
 ------------------------------------------

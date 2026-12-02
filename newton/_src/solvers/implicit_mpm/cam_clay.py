@@ -26,6 +26,7 @@ class CamClayMaterial:
     initial_pressure: wp.array[float]
     initial_preconsolidation_pressure: wp.array[float]
     initial_specific_volume: wp.array[float]
+    softening_factor: wp.array[float]
 
 
 MATERIAL_NAMES = (
@@ -36,7 +37,11 @@ MATERIAL_NAMES = (
     "initial_pressure",
     "initial_preconsolidation_pressure",
     "initial_specific_volume",
+    "softening_factor",
 )
+
+MATERIAL_DEFAULTS = {"softening_factor": 1.0}
+"""Defaults of the Cam-Clay material attributes; the others default to zero and must be authored."""
 
 
 def cam_clay_material(model, particle_flags):
@@ -231,6 +236,9 @@ def update_cam_clay_history(
     # stress lies on; under dilation the cap shrinks here, after the step.
     delta_log_cap = previous_volume[i] * (history_sum[i][2] / weight)
     delta_log_cap /= material.compression_index[i] - material.swelling_index[i]
+    if delta_log_cap < 0.0:
+        # Under dilation the cap may shrink faster than the volume law (softening rate, Gaume et al. 2018)
+        delta_log_cap *= material.softening_factor[i]
     cap = previous_cap[i] * wp.exp(delta_log_cap)
     if not (wp.isfinite(cap) and cap > 0.0 and wp.isfinite(volume) and volume > 1.0):
         error[0] = 1

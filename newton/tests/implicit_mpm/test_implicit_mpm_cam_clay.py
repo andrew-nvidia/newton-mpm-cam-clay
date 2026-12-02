@@ -23,7 +23,9 @@ def _specific_volume(p, cap):
     return 3.32 - LAMBDA * np.log(cap / 1_000.0) + KAPPA * np.log(cap / p)
 
 
-def _build_specimen(device, ocrs, *, solver_name="gs", mass=0.0, integration_scheme="pic", offset=0.05):
+def _build_specimen(
+    device, ocrs, *, solver_name="gs", mass=0.0, integration_scheme="pic", offset=0.05, softening_factors=None
+):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     SolverImplicitMPM.register_custom_attributes(builder)
     for i, ocr in enumerate(ocrs):
@@ -37,6 +39,9 @@ def _build_specimen(device, ocrs, *, solver_name="gs", mass=0.0, integration_sch
             "mpm:cam_clay_initial_preconsolidation_pressure": cap,
             "mpm:cam_clay_initial_specific_volume": _specific_volume(P0, cap),
         }
+        # None leaves the softening factor at its registered default.
+        if softening_factors is not None and softening_factors[i] is not None:
+            attributes["mpm:cam_clay_softening_factor"] = softening_factors[i]
         # Massless MPM particles prescribe an affine grid velocity through APIC.
         # Separate cells give the material points independent strain histories.
         builder.add_particle(
@@ -190,6 +195,43 @@ def test_cam_clay_constant_volume(test, device):
     np.testing.assert_allclose(v, _specific_volume(P0, ocrs * P0), rtol=1.0e-5)
 
 
+def test_cam_clay_softening_factor(test, device):
+    """Scale the cap reduction under plastic dilation only, leaving the default and compaction unchanged."""
+    factor = 3.0
+    # Dry side (OCR 8) softens with plastic dilation; wet side (OCR 1.6) hardens with plastic compaction.
+    ocrs = np.array([8.0, 8.0, 8.0, 1.6, 1.6])
+    model, solver = _build_specimen(device, ocrs, softening_factors=(None, 1.0, factor, None, factor))
+    np.testing.assert_array_equal(model.mpm.cam_clay_softening_factor.numpy(), [1.0, 1.0, factor, 1.0, factor])
+    state = model.state()
+    cap0 = ocrs * P0
+    first_softening = None
+    for _i in range(72):
+        _step(solver, state, np.zeros(len(ocrs)), np.full(len(ocrs), 0.0025))
+        p, q, cap, _ = _state_invariants(state)
+        if first_softening is None and cap[0] < cap0[0]:
+            first_softening = (p, q, cap)
+    test.assertIsNotNone(first_softening)
+    p_first, q_first, cap_first = first_softening
+    # The cap shrinks after the step, so the first softening step returns the same stress for both factors
+    # and only the cap reduction is scaled.
+    np.testing.assert_allclose(p_first[2], p_first[0], rtol=1.0e-5)
+    np.testing.assert_allclose(q_first[2], q_first[0], rtol=1.0e-5)
+    np.testing.assert_allclose(np.log(cap_first[2] / cap0[2]), factor * np.log(cap_first[0] / cap0[0]), rtol=1.0e-3)
+
+    p, q, cap, v = _state_invariants(state)
+    # The default factor is the volume law.
+    np.testing.assert_allclose(cap[1], cap[0], rtol=1.0e-5)
+    np.testing.assert_allclose(q[1], q[0], rtol=1.0e-5)
+    # Faster softening ends weaker; the specific volume follows the imposed strain only.
+    test.assertLess(float(cap[2]), 0.9 * float(cap[0]))
+    test.assertLess(float(q[2]), 0.9 * float(q[0]))
+    np.testing.assert_allclose(v[2], v[0], rtol=1.0e-6)
+    # Under compaction the factor has no effect.
+    test.assertGreater(float(cap[3]), cap0[3])
+    np.testing.assert_allclose(cap[4], cap[3], rtol=1.0e-5)
+    np.testing.assert_allclose(q[4], q[3], rtol=1.0e-5)
+
+
 def test_cam_clay_rotation_and_retry(test, device):
     """Rotate the prestress and leave accepted particle history intact on failure."""
     model, solver = _build_specimen(device, (1.6,), solver_name="jacobi")
@@ -274,6 +316,9 @@ add_function_test(
 add_function_test(TestImplicitMPMCamClay, "test_cam_clay_drained", test_cam_clay_drained, devices=["cpu"])
 add_function_test(
     TestImplicitMPMCamClay, "test_cam_clay_constant_volume", test_cam_clay_constant_volume, devices=["cpu"]
+)
+add_function_test(
+    TestImplicitMPMCamClay, "test_cam_clay_softening_factor", test_cam_clay_softening_factor, devices=["cpu"]
 )
 add_function_test(
     TestImplicitMPMCamClay, "test_cam_clay_rotation_and_retry", test_cam_clay_rotation_and_retry, devices=["cpu"]

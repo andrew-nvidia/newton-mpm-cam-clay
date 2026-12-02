@@ -31,6 +31,9 @@ from ...sim import ModelFlags, StateFlags
 from ..coupled.interface import CouplingInterface
 from ..solver import SolverBase
 from .cam_clay import (
+    MATERIAL_DEFAULTS as CAM_CLAY_MATERIAL_DEFAULTS,
+)
+from .cam_clay import (
     MATERIAL_NAMES as CAM_CLAY_MATERIAL_NAMES,
 )
 from .cam_clay import (
@@ -1641,6 +1644,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             - ``mpm:cam_clay_initial_pressure``: Initial isotropic mean effective pressure, compression positive [Pa].
             - ``mpm:cam_clay_initial_preconsolidation_pressure``: Initial cap pressure [Pa].
             - ``mpm:cam_clay_initial_specific_volume``: Initial total volume divided by solid volume.
+            - ``mpm:cam_clay_softening_factor``: Multiplier on the cap reduction under plastic dilation
+              (default 1: the volume law ``d ln p_c = v / (lambda - kappa) d(-tr eps_p)``).
 
         Attributes registered on Model (per-shape):
             - ``mpm:collider_adhesion``: Collider adhesion in Pa, used when the shape is a collider
@@ -1872,7 +1877,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     frequency=newton.Model.AttributeFrequency.PARTICLE,
                     assignment=newton.Model.AttributeAssignment.MODEL,
                     dtype=wp.float32,
-                    default=0.0,
+                    default=CAM_CLAY_MATERIAL_DEFAULTS.get(name, 0.0),
                     namespace="mpm",
                 )
             )
