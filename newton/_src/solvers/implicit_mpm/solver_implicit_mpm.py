@@ -39,7 +39,6 @@ from .cam_clay import (
     cam_clay_strain_rhs,
     cam_clay_yield_parameters,
     prepare_cam_clay_state,
-    relax_cam_clay_cap,
     reset_cam_clay_state,
     update_cam_clay_history,
     update_cam_clay_stress,
@@ -3926,75 +3925,51 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         if np.any(scale > _CAM_CLAY_MAX_DELASSUS_SCALE):
             scratch.delassus_scale.assign(np.minimum(scale, _CAM_CLAY_MAX_DELASSUS_SCALE))
 
-        # Each cap iteration solves the same timestep, including the original
-        # momentum and contact data. The solve overwrites these buffers.
-        solve_inputs = (
-            scratch.velocity_field.dof_values,
-            scratch.elastic_strain_delta_field.dof_values,
-            scratch.stress_field.dof_values,
-            scratch.impulse_field.dof_values,
-            scratch.collider_velocity,
-        )
-        saved_inputs = [wp.clone(array) for array in solve_inputs]
-        trial_cap = wp.clone(previous_cap)
+        # The local return hardens the cap implicitly under compaction and keeps it
+        # under dilation (see solve_flow_rule_camclay), so one rheology solve
+        # suffices; the cap then follows from the converged plastic strain.
         next_cap = wp.clone(previous_cap)
         next_volume = wp.clone(previous_volume)
-        error = wp.zeros(1, dtype=float)
+        error = wp.zeros(1, dtype=int)
         yield_field = scratch.strain_yield_parameters_field
-        node_indices = yield_field.space_partition.space_node_indices()
+        wp.launch(
+            cam_clay_yield_parameters,
+            dim=scratch.strain_node_count,
+            inputs=[
+                yield_field.space_partition.space_node_indices(),
+                pic.cell_particle_indices,
+                previous_cap,
+                previous_volume,
+                scratch.strain_node_particle_volume,
+                self._cam_clay_material,
+                particle_flags,
+            ],
+            outputs=[yield_field.dof_values],
+        )
+        _solve_graph = self._solve_rheology(scratch, rigidity_operator)
+        fem.interpolate(
+            update_cam_clay_history,
+            at=pic,
+            fields={
+                "grid_velocity": scratch.velocity_field,
+                "plastic_strain": scratch.plastic_strain_delta_field,
+            },
+            values={
+                "dt": dt,
+                "material": self._cam_clay_material,
+                "particle_flags": particle_flags,
+                "previous_cap": previous_cap,
+                "previous_volume": previous_volume,
+                "next_cap": next_cap,
+                "next_volume": next_volume,
+                "error": error,
+            },
+            temporary_store=self.temporary_store,
+        )
+        if int(error.numpy()[0]):
+            raise RuntimeError("Modified Cam-Clay produced an invalid cap or specific volume. Reduce dt.")
 
-        for iteration in range(32):
-            if iteration:
-                for array, saved in zip(solve_inputs, saved_inputs, strict=True):
-                    wp.copy(array, saved)
-            wp.launch(
-                cam_clay_yield_parameters,
-                dim=scratch.strain_node_count,
-                inputs=[
-                    node_indices,
-                    pic.cell_particle_indices,
-                    trial_cap,
-                    self._cam_clay_material,
-                    particle_flags,
-                ],
-                outputs=[yield_field.dof_values],
-            )
-            _solve_graph = self._solve_rheology(scratch, rigidity_operator)
-            error.zero_()
-            fem.interpolate(
-                update_cam_clay_history,
-                at=pic,
-                fields={
-                    "grid_velocity": scratch.velocity_field,
-                    "plastic_strain": scratch.plastic_strain_delta_field,
-                },
-                values={
-                    "dt": dt,
-                    "material": self._cam_clay_material,
-                    "particle_flags": particle_flags,
-                    "previous_cap": previous_cap,
-                    "previous_volume": previous_volume,
-                    "trial_cap": trial_cap,
-                    "next_cap": next_cap,
-                    "next_volume": next_volume,
-                    "error": error,
-                },
-                temporary_store=self.temporary_store,
-            )
-            cap_error = float(error.numpy()[0])
-            if cap_error <= 2.0e-6:
-                break
-            if cap_error >= 1.0e30 or not math.isfinite(cap_error):
-                raise RuntimeError("Modified Cam-Clay produced an invalid cap or specific volume. Reduce dt.")
-            wp.launch(
-                relax_cam_clay_cap, dim=self.model.particle_count, inputs=[self._cam_clay_material, trial_cap, next_cap]
-            )
-        else:
-            raise RuntimeError("Modified Cam-Clay cap iteration did not converge. Reduce dt.")
-
-        # Publish the cap used in the converged solve so stress and yield
-        # surface agree up to the local projection precision.
-        wp.copy(state_out.mpm.cam_clay_preconsolidation_pressure, trial_cap)
+        wp.copy(state_out.mpm.cam_clay_preconsolidation_pressure, next_cap)
         wp.copy(state_out.mpm.cam_clay_specific_volume, next_volume)
         wp.copy(state_out.mpm.particle_stress, previous_stress)
         if state_out is not state_in:

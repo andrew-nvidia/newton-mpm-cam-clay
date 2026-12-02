@@ -184,7 +184,8 @@ particle histories from the material, and :meth:`~newton.solvers.SolverImplicitM
 restores the same initial state. The model uses compression-positive
 effective stress, PIC integration, and a nonlinear final rheology solve.
 The pressure-dependent bulk modulus is frozen at the start of each step.
-Cap convergence is checked during eager stepping. The model uses
+Each step checks the updated caps and specific volumes on the host, so
+stepping must be eager (no CUDA graph capture). The model uses
 ``critical_fraction=0`` and ``carry_residual_strain="none"``.
 
 Mapping loaded vertices to authored points

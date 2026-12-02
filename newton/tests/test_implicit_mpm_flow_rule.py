@@ -474,11 +474,42 @@ def test_flow_rule_camclay_normal_clamping(test, device):
     pmax = 100.0 * ps
     test.assertLessEqual(r_out[0], pmax + 1e-2, "Cam-clay: r_N should be clamped to pmax")
 
-    yp = _make_yield_params(friction=0.5, yield_pressure=100.0, dilatancy=1.0)
+    yp = _make_yield_params(friction=0.5, yield_pressure=100.0, yield_stress=0.0, dilatancy=1.0)
     for load, pressure in ((b, pmax), (-b, 0.0)):
         u = _run_camclay(D, load, r, yp, device)
         stress = (u - load) / D
         np.testing.assert_allclose(stress, [pressure, 0.0, 0.0, 0.0, 0.0, 0.0], atol=1.0e-4)
+
+
+def test_flow_rule_camclay_implicit_hardening(test, device):
+    """Harden the cap implicitly under compaction; keep it under dilation."""
+    D = np.array([1.0, 0.7, 1.3, 0.9, 1.1, 0.8], dtype=np.float32)
+    hardening = 0.005  # ln(p_c) changes by a few percent, as in a time step
+    yp = _make_yield_params(friction=0.5, yield_pressure=100.0, yield_stress=hardening, dilatancy=1.0)
+    fixed = yp.copy()
+    fixed[2] = 0.0
+    r_guess = np.zeros(6, dtype=np.float32)
+
+    # Wet side: compaction grows the cap, and the stress lies on the hardened ellipse.
+    b = -D * np.array([135.0, 10.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
+    u = _run_camclay(D, b, r_guess, yp, device)
+    log_cap = -hardening * u[0]
+    test.assertGreater(log_cap, 1.0e-3)
+    hardened = fixed.copy()
+    hardened[[0, 1, 3]] *= np.exp(log_cap)
+    r = (u - b) / D
+    r_min, r_max = -hardened[1], hardened[0]
+    normal_radius = 0.5 * (r_max - r_min)
+    shear_radius = normal_radius * (hardened[3] / r_max) / np.sqrt(1.0 - 2.0 * r_min / r_max)
+    ellipse = ((r[0] - 0.5 * (r_min + r_max)) / normal_radius) ** 2 + np.sum((r[1:] / shear_radius) ** 2)
+    test.assertAlmostEqual(float(ellipse), 1.0, delta=1.0e-4)
+    np.testing.assert_allclose(u, _run_camclay(D, b, r_guess, hardened, device), rtol=1.0e-4, atol=1.0e-4)
+
+    # Dry side: dilation returns to the start-of-step ellipse.
+    b = -D * np.array([40.0, 120.0, -60.0, 0.0, 30.0, 0.0], dtype=np.float32)
+    u = _run_camclay(D, b, r_guess, yp, device)
+    test.assertGreater(u[0], 0.0)
+    np.testing.assert_array_equal(u, _run_camclay(D, b, r_guess, fixed, device))
 
 
 def test_flow_rule_camclay_anisotropic(test, device):
@@ -722,6 +753,12 @@ add_function_test(
 )
 add_function_test(
     TestSolveFlowRule, "test_flow_rule_camclay_anisotropic", test_flow_rule_camclay_anisotropic, devices=devices
+)
+add_function_test(
+    TestSolveFlowRule,
+    "test_flow_rule_camclay_implicit_hardening",
+    test_flow_rule_camclay_implicit_hardening,
+    devices=devices,
 )
 add_function_test(
     TestSolveFlowRule, "test_flow_rule_camclay_zero_yield", test_flow_rule_camclay_zero_yield, devices=devices

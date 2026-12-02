@@ -2548,12 +2548,16 @@ def solve_rheology(
     if nesterov is not None:
         nesterov.release()
 
-    converged = True
+    finite = True
     if rheology.use_cam_clay:
+        # The cap is hardened inside the local return, so an unconverged solve leaves
+        # only an equilibrium residual, as for Drucker-Prager. Stop only on divergence.
         host_scale = tolerance_scale if rheology.strain_environment_offsets is None else tolerance_scale.numpy()
         residual = rheology_solver.eval_residual().numpy()
         l2, linf = _nonlinear_solver_result_norms(residual, host_scale)
-        converged = l2 < tolerance and linf < tolerance
+        finite = math.isfinite(l2) and math.isfinite(linf)
+        if finite and not (l2 < tolerance and linf < tolerance):
+            logger.debug("Modified Cam-Clay grid solve stopped at residuals %s, %s (tolerance %s)", l2, linf, tolerance)
 
     # release temporary storage
     rheology_solver.release()
@@ -2565,7 +2569,7 @@ def solve_rheology(
 
     delassus_operator.postprocess_stress_and_strain()
     delassus_operator.release()
-    if not converged:
-        raise RuntimeError("Modified Cam-Clay grid solve did not converge. Increase max_iterations or reduce dt.")
+    if not finite:
+        raise RuntimeError("Modified Cam-Clay grid solve diverged. Reduce dt.")
 
     return solve_graph

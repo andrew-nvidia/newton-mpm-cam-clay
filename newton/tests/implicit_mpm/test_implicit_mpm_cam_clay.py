@@ -91,7 +91,8 @@ def test_cam_clay_isotropic(test, device):
     np.testing.assert_array_equal(state.mpm.particle_stress.numpy(), 0.0)
     p, q, cap, v = _state_invariants(output)
     v0 = _specific_volume(P0, P0)
-    np.testing.assert_allclose(p, cap, rtol=2.0e-6)
+    # The stress lies on the implicitly hardened cap to the grid solve tolerance.
+    np.testing.assert_allclose(p, cap, rtol=1.0e-5)
     np.testing.assert_allclose(q, 0.0, atol=1.0e-2)
     test.assertGreater(float(cap[0]), P0)
     np.testing.assert_allclose((v0 - v) / np.log(p / P0), LAMBDA, rtol=0.01)
@@ -104,7 +105,8 @@ def test_cam_clay_isotropic(test, device):
     _step(solver, output, np.full(1, 0.00005), zero_shear)
     p_reload, _, cap_reload, v_reload = _state_invariants(output)
     np.testing.assert_allclose(p_reload, p, rtol=3.0e-5)
-    np.testing.assert_array_equal(cap_reload, cap)
+    # Reloading to the cap is elastic; float32 rounding in the GPU solve may move it by a few ulp.
+    np.testing.assert_allclose(cap_reload, cap, rtol=1.0e-6)
     np.testing.assert_allclose(v_reload, v, rtol=1.0e-6)
 
     solver.reset(output)
@@ -148,7 +150,7 @@ def test_cam_clay_drained(test, device):
     ocrs = np.array([1.6, 8.0])
     model, solver = _build_specimen(device, ocrs)
     state = model.state()
-    volumetric, shear, p_ref, q_ref, v_ref = _drained_path(ocrs)
+    volumetric, shear, p_ref, q_ref, v_ref = _drained_path(ocrs, step_scale=2)
     p_history = []
     q_history = []
     v_history = []
@@ -206,7 +208,8 @@ def test_cam_clay_rotation_and_retry(test, device):
     np.testing.assert_array_equal(cap, 1.6 * P0)
     np.testing.assert_allclose(v, _specific_volume(P0, 1.6 * P0), rtol=1.0e-6)
 
-    with test.assertRaisesRegex(RuntimeError, "specific volume"):
+    # The implicit cap search is bounded, so this step fails in the volume check (or diverges).
+    with test.assertRaisesRegex(RuntimeError, "specific volume|diverged"):
         _step(solver, state, np.array([1.5]), np.zeros(1))
     np.testing.assert_array_equal(state.mpm.particle_stress.numpy(), actual_stress)
     np.testing.assert_array_equal(state.mpm.cam_clay_preconsolidation_pressure.numpy(), cap)

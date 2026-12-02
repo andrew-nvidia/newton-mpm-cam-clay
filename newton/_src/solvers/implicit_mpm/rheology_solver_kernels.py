@@ -45,7 +45,8 @@ class YieldParamVec(wp.types.vector(length=6, dtype=wp.float32)):
 
         [0] p_max * sqrt(3/2)       -- scaled compressive yield pressure
         [1] p_min * sqrt(3/2)       -- scaled tensile yield pressure
-        [2] s_max                   -- deviatoric yield stress
+        [2] s_max                   -- deviatoric yield stress (Drucker-Prager);
+                                       hardening modulus d ln p_c / d(-u_N) under compaction (Modified Cam-Clay)
         [3] mu * p_max              -- frictional shear limit
         [4] dilatancy               -- dilatancy factor
         [5] viscosity               -- viscosity
@@ -544,11 +545,90 @@ def solve_sliding_aniso(
     return u
 
 
+_CAM_CLAY_MAX_LOG_CAP_STEP = wp.constant(10.0)
+"""Largest cap growth ln(p_c / p_c^n) the implicit Cam-Clay return searches in one step."""
+
+
+@wp.func
+def _scale_camclay_cap(yield_params: YieldParamVec, log_ratio: float):
+    """Scale the Cam-Clay ellipse (cap, tensile bound and shear limit) by ``exp(log_ratio)``."""
+    ratio = wp.exp(log_ratio)
+    scaled = yield_params
+    scaled[0] = yield_params[0] * ratio
+    scaled[1] = yield_params[1] * ratio
+    scaled[3] = yield_params[3] * ratio
+    return scaled
+
+
 @wp.func
 def solve_flow_rule_camclay(
     D: vec6,
     b: vec6,
     _r_guess: vec6,
+    yield_params: YieldParamVec,
+):
+    """Associated Cam-Clay return, hardening the cap implicitly under compaction.
+
+    ``yield_params[2]`` holds the hardening modulus ``H = d ln p_c / d(-u_N)``,
+    where ``u_N`` is the normal (spherical) component of the plastic strain
+    increment. Under plastic compaction the returned plastic strain satisfies
+    ``ln(p_c / p_c^n) = -H u_N`` on the ellipse of the hardened cap, so the
+    stress, plastic strain and cap of each strain node agree whenever the
+    rheology solver visits it. Under plastic dilation the return uses the
+    start-of-step cap, and the caller shrinks the cap after the step: with a
+    small ``lambda - kappa`` an implicit cap reduction snaps back and the grid
+    solve does not converge. ``H = 0`` keeps the cap fixed.
+    """
+    u = _project_camclay(D, b, yield_params)
+    hardening = yield_params[2]
+    if hardening <= 0.0 or get_dilatancy(yield_params) == 0.0:
+        return u
+
+    # Find the root of g(s) = s + H u_N(s), s = ln(p_c / p_c^n). Under
+    # compaction (u_N < 0) g is increasing and [0, -H u_N(0)] brackets the
+    # root. The bracket is bounded so that an unphysical step cannot overflow
+    # the cap; the specific-volume check then reports it.
+    g0 = hardening * u[0]
+    if g0 >= 0.0:
+        return u
+    s_lo = float(0.0)
+    g_lo = g0
+    s_hi = wp.min(-g0, _CAM_CLAY_MAX_LOG_CAP_STEP)
+    u_hi = _project_camclay(D, b, _scale_camclay_cap(yield_params, s_hi))
+    g_hi = s_hi + hardening * u_hi[0]
+    if g_hi <= 0.0:
+        return u_hi
+
+    # Illinois regula falsi on the bracket, with a bisection step every third
+    # iteration: g has a kink where the trial enters the grown ellipse.
+    side = int(0)
+    for iteration in range(100):
+        s = (s_lo * g_hi - s_hi * g_lo) / (g_hi - g_lo)
+        if iteration % 3 == 2:
+            s = 0.5 * (s_lo + s_hi)
+        u = _project_camclay(D, b, _scale_camclay_cap(yield_params, s))
+        g = s + hardening * u[0]
+        if wp.abs(g) <= 1.0e-6 * (wp.abs(s) + 1.0e-3) or s_hi - s_lo <= 1.0e-7 * (wp.abs(s) + 1.0):
+            break
+        if g < 0.0:
+            s_lo = s
+            g_lo = g
+            if side == -1:
+                g_hi *= 0.5
+            side = -1
+        else:
+            s_hi = s
+            g_hi = g
+            if side == 1:
+                g_lo *= 0.5
+            side = 1
+    return u
+
+
+@wp.func
+def _project_camclay(
+    D: vec6,
+    b: vec6,
     yield_params: YieldParamVec,
 ):
     r_N_min, r_N_max = normal_yield_bounds(yield_params)

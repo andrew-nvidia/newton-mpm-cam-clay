@@ -158,6 +158,8 @@ def cam_clay_yield_parameters(
     space_node_indices: wp.array[int],
     cell_particle_indices: wp.array[int],
     cap: wp.array[float],
+    specific_volume: wp.array[float],
+    node_volume_fraction: wp.array[float],
     material: CamClayMaterial,
     particle_flags: wp.array[int],
     yield_params: wp.array[YieldParamVec],
@@ -169,8 +171,16 @@ def cam_clay_yield_parameters(
         i = cell_particle_indices[space_node]
         if (particle_flags[i] & newton.ParticleFlags.ACTIVE) != 0:
             # With r_N = sqrt(3/2) p and q = sqrt(3) |r_T|, the shear diameter is M p_c / sqrt(3).
+            # The third slot carries the hardening modulus d ln p_c / d(-u_N) of the local return.
+            # The solver's strain u is integrated over the node: u = 2 w eps_p, with w the node's particle
+            # volume fraction (the factor 2 as in inverse_scale_sym_tensor). tr(eps_p) = sqrt(6) eps_p,N,
+            # and d ln p_c = v / (lambda - kappa) d(-tr(eps_p)).
+            hardening = float(0.0)
+            if node_volume_fraction[node] > 0.0:
+                hardening = wp.sqrt(6.0) * specific_volume[i] / (2.0 * node_volume_fraction[node])
+                hardening /= material.compression_index[i] - material.swelling_index[i]
             yield_params[node] = YieldParamVec.from_values(
-                material.critical_state_ratio[i] / wp.sqrt(3.0), cap[i], 0.0, 0.0, 1.0, 0.0
+                material.critical_state_ratio[i] / wp.sqrt(3.0), cap[i], 0.0, hardening, 1.0, 0.0
             )
 
 
@@ -184,35 +194,27 @@ def update_cam_clay_history(
     particle_flags: wp.array[int],
     previous_cap: wp.array[float],
     previous_volume: wp.array[float],
-    trial_cap: wp.array[float],
     next_cap: wp.array[float],
     next_volume: wp.array[float],
-    error: wp.array[float],
+    error: wp.array[int],
 ):
     i = s.qp_index
     if (particle_flags[i] & newton.ParticleFlags.ACTIVE) == 0:
         return
 
     volume = previous_volume[i] * wp.exp(dt * fem.div(grid_velocity, s))
+    # Same hardening law as the local return (start-of-step specific volume). Under
+    # compaction the cap recovered from the converged plastic strain is the one the
+    # stress lies on; under dilation the cap shrinks here, after the step.
     plastic_compression = -wp.trace(plastic_strain(s))
-    delta_log_cap = 0.5 * (previous_volume[i] + volume) * plastic_compression
+    delta_log_cap = previous_volume[i] * plastic_compression
     delta_log_cap /= material.compression_index[i] - material.swelling_index[i]
     cap = previous_cap[i] * wp.exp(delta_log_cap)
     if not (wp.isfinite(cap) and cap > 0.0 and wp.isfinite(volume) and volume > 1.0):
-        wp.atomic_max(error, 0, float(1.0e30))
+        error[0] = 1
         return
     next_cap[i] = cap
     next_volume[i] = volume
-    wp.atomic_max(error, 0, wp.abs(wp.log(cap / trial_cap[i])))
-
-
-@wp.kernel
-def relax_cam_clay_cap(material: CamClayMaterial, trial_cap: wp.array[float], next_cap: wp.array[float]):
-    i = wp.tid()
-    if trial_cap[i] > 0.0 and next_cap[i] > 0.0:
-        # The isotropic cap response becomes stiff as the two slopes approach.
-        relaxation = wp.min(0.5, 1.0 - material.swelling_index[i] / material.compression_index[i])
-        trial_cap[i] *= wp.exp(relaxation * wp.log(next_cap[i] / trial_cap[i]))
 
 
 @fem.integrand
