@@ -185,29 +185,51 @@ def cam_clay_yield_parameters(
 
 
 @fem.integrand
-def update_cam_clay_history(
+def accumulate_cam_clay_history(
     s: fem.Sample,
+    domain: fem.Domain,
     grid_velocity: fem.Field,
     plastic_strain: fem.Field,
     dt: float,
+    gimp: bool,
+    particle_volume: wp.array[float],
+    particle_flags: wp.array[int],
+    history_sum: wp.array[wp.vec3],
+):
+    """Sum, per particle, the weighted log volume change and plastic compression of its quadrature points."""
+    i = s.qp_index
+    if (particle_flags[i] & newton.ParticleFlags.ACTIVE) == 0:
+        return
+    # Share of the particle carried by this quadrature point: 1 with PIC, the overlap fraction with GIMP.
+    weight = float(1.0)
+    if gimp:
+        weight = s.qp_weight * fem.measure(domain, s) / particle_volume[i]
+    log_volume_change = dt * fem.div(grid_velocity, s)
+    plastic_compression = -wp.trace(plastic_strain(s))
+    wp.atomic_add(history_sum, i, wp.vec3(weight, weight * log_volume_change, weight * plastic_compression))
+
+
+@wp.kernel
+def update_cam_clay_history(
     material: CamClayMaterial,
     particle_flags: wp.array[int],
+    history_sum: wp.array[wp.vec3],
     previous_cap: wp.array[float],
     previous_volume: wp.array[float],
     next_cap: wp.array[float],
     next_volume: wp.array[float],
     error: wp.array[int],
 ):
-    i = s.qp_index
-    if (particle_flags[i] & newton.ParticleFlags.ACTIVE) == 0:
-        return
+    i = wp.tid()
+    weight = history_sum[i][0]
+    if (particle_flags[i] & newton.ParticleFlags.ACTIVE) == 0 or weight <= 0.0:
+        return  # particles outside the grid keep their history
 
-    volume = previous_volume[i] * wp.exp(dt * fem.div(grid_velocity, s))
+    volume = previous_volume[i] * wp.exp(history_sum[i][1] / weight)
     # Same hardening law as the local return (start-of-step specific volume). Under
     # compaction the cap recovered from the converged plastic strain is the one the
     # stress lies on; under dilation the cap shrinks here, after the step.
-    plastic_compression = -wp.trace(plastic_strain(s))
-    delta_log_cap = previous_volume[i] * plastic_compression
+    delta_log_cap = previous_volume[i] * (history_sum[i][2] / weight)
     delta_log_cap /= material.compression_index[i] - material.swelling_index[i]
     cap = previous_cap[i] * wp.exp(delta_log_cap)
     if not (wp.isfinite(cap) and cap > 0.0 and wp.isfinite(volume) and volume > 1.0):
@@ -220,24 +242,40 @@ def update_cam_clay_history(
 @fem.integrand
 def update_cam_clay_stress(
     s: fem.Sample,
+    domain: fem.Domain,
     grid_velocity: fem.Field,
     grid_stress: fem.Field,
     grid_elastic_strain: fem.Field,
     grid_plastic_strain: fem.Field,
     dt: float,
+    gimp: bool,
+    particle_volume: wp.array[float],
     particle_flags: wp.array[int],
+    previous_elastic_deformation: wp.array[wp.mat33],
+    previous_plastic_volume_ratio: wp.array[float],
     stress: wp.array[wp.mat33],
     elastic_deformation: wp.array[wp.mat33],
     plastic_volume_ratio: wp.array[float],
 ):
+    """Add this quadrature point's share of the particle stress and deformation; the outputs start at zero."""
     i = s.qp_index
     if (particle_flags[i] & newton.ParticleFlags.ACTIVE) == 0:
         return
+    # Share of the particle carried by this quadrature point: 1 with PIC, the overlap fraction with GIMP.
+    weight = float(1.0)
+    if gimp:
+        weight = s.qp_weight * fem.measure(domain, s) / particle_volume[i]
 
     # Rotate the spatial stress with the incremental deformation.
     F = wp.identity(n=3, dtype=float) + dt * fem.grad(grid_velocity, s)
     U, _singular_values, V = wp.svd3(F)
     rotation = U @ wp.transpose(V)
-    stress[i] = rotation @ grid_stress(s) @ wp.transpose(rotation)
-    elastic_deformation[i] = (rotation + grid_elastic_strain(s)) @ elastic_deformation[i]
-    plastic_volume_ratio[i] *= wp.exp(wp.trace(grid_plastic_strain(s)))
+    wp.atomic_add(stress, i, weight * (rotation @ grid_stress(s) @ wp.transpose(rotation)))
+    wp.atomic_add(
+        elastic_deformation, i, weight * ((rotation + grid_elastic_strain(s)) @ previous_elastic_deformation[i])
+    )
+    wp.atomic_add(
+        plastic_volume_ratio,
+        i,
+        weight * (previous_plastic_volume_ratio[i] * wp.exp(wp.trace(grid_plastic_strain(s)))),
+    )

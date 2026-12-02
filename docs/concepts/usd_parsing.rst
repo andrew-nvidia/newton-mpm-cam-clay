@@ -182,7 +182,7 @@ strain_basis="pic")`` and pass the corresponding ``mpm:cam_clay_*``
 attributes to the builder in SI units. The first step initializes fresh
 particle histories from the material, and :meth:`~newton.solvers.SolverImplicitMPM.reset`
 restores the same initial state. The model uses compression-positive
-effective stress, PIC integration, and a nonlinear final rheology solve.
+effective stress, PIC or GIMP integration, and a nonlinear final rheology solve.
 The pressure-dependent bulk modulus is frozen at the start of each step.
 Each step checks the updated caps and specific volumes on the host, so
 stepping must be eager (no CUDA graph capture). The model uses

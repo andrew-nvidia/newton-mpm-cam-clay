@@ -34,6 +34,7 @@ from .cam_clay import (
     MATERIAL_NAMES as CAM_CLAY_MATERIAL_NAMES,
 )
 from .cam_clay import (
+    accumulate_cam_clay_history,
     cam_clay_compliance_form,
     cam_clay_material,
     cam_clay_strain_rhs,
@@ -1348,8 +1349,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
         Modified Cam-Clay uses rate-independent associated plasticity and
         a constant shear modulus. Select a particle strain basis (such as
-        ``"pic"``) and PIC integration. It requires a nonlinear final
-        rheology solver and eager stepping.
+        ``"pic"``); PIC and GIMP integration are supported, and with GIMP each
+        particle's history is the volume-weighted average over the cells its
+        domain overlaps. It requires a nonlinear final rheology solver and
+        eager stepping.
 
         .. experimental::
 
@@ -1913,8 +1916,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             raise ValueError(f"Invalid implicit MPM constitutive model: {config.constitutive_model!r}")
         use_cam_clay = config.constitutive_model == "modified_cam_clay"
         if use_cam_clay:
-            if not config.strain_basis.startswith("pic") or config.integration_scheme != "pic":
-                raise ValueError("Modified Cam-Clay requires a particle strain basis and PIC integration.")
+            if not config.strain_basis.startswith("pic"):
+                raise ValueError("Modified Cam-Clay requires a particle strain basis.")
             if config.critical_fraction != 0.0 or config.carry_residual_strain != "none":
                 raise ValueError("Modified Cam-Clay requires critical_fraction=0 and carry_residual_strain='none'.")
             if not config.enable_compliance:
@@ -3947,8 +3950,13 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             outputs=[yield_field.dof_values],
         )
         _solve_graph = self._solve_rheology(scratch, rigidity_operator)
+
+        # Each particle's quadrature points (one with PIC, one per overlapped cell with GIMP) add their
+        # volume-weighted share; the particle history and stress follow from the sums.
+        particle_volume = self._mpm_model.material_particle_volume
+        history_sum = wp.zeros(self.model.particle_count, dtype=wp.vec3)
         fem.interpolate(
-            update_cam_clay_history,
+            accumulate_cam_clay_history,
             at=pic,
             fields={
                 "grid_velocity": scratch.velocity_field,
@@ -3956,25 +3964,54 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             },
             values={
                 "dt": dt,
-                "material": self._cam_clay_material,
+                "gimp": self.gimp,
+                "particle_volume": particle_volume,
                 "particle_flags": particle_flags,
-                "previous_cap": previous_cap,
-                "previous_volume": previous_volume,
-                "next_cap": next_cap,
-                "next_volume": next_volume,
-                "error": error,
+                "history_sum": history_sum,
             },
             temporary_store=self.temporary_store,
+        )
+        wp.launch(
+            update_cam_clay_history,
+            dim=self.model.particle_count,
+            inputs=[
+                self._cam_clay_material,
+                particle_flags,
+                history_sum,
+                previous_cap,
+                previous_volume,
+            ],
+            outputs=[next_cap, next_volume, error],
         )
         if int(error.numpy()[0]):
             raise RuntimeError("Modified Cam-Clay produced an invalid cap or specific volume. Reduce dt.")
 
         wp.copy(state_out.mpm.cam_clay_preconsolidation_pressure, next_cap)
         wp.copy(state_out.mpm.cam_clay_specific_volume, next_volume)
-        wp.copy(state_out.mpm.particle_stress, previous_stress)
-        if state_out is not state_in:
-            state_out.mpm.particle_elastic_strain.assign(state_in.mpm.particle_elastic_strain)
-            state_out.mpm.particle_Jp.assign(state_in.mpm.particle_Jp)
+        if state_in is state_out:
+            previous_elastic_deformation = wp.clone(state_in.mpm.particle_elastic_strain)
+            previous_plastic_volume_ratio = wp.clone(state_in.mpm.particle_Jp)
+        else:
+            previous_elastic_deformation = state_in.mpm.particle_elastic_strain
+            previous_plastic_volume_ratio = state_in.mpm.particle_Jp
+        # Zero the values the quadrature points accumulate into; particles outside the grid keep theirs.
+        for previous, values in (
+            (previous_stress, state_out.mpm.particle_stress),
+            (previous_elastic_deformation, state_out.mpm.particle_elastic_strain),
+            (previous_plastic_volume_ratio, state_out.mpm.particle_Jp),
+        ):
+            wp.launch(
+                reset_particle_values,
+                dim=self.model.particle_count,
+                inputs=[
+                    scratch.particle_cells,
+                    particle_flags,
+                    self._mpm_model.particle_density,
+                    False,
+                    previous,
+                    values,
+                ],
+            )
         fem.interpolate(
             update_cam_clay_stress,
             at=pic,
@@ -3986,7 +4023,11 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             },
             values={
                 "dt": dt,
+                "gimp": self.gimp,
+                "particle_volume": particle_volume,
                 "particle_flags": particle_flags,
+                "previous_elastic_deformation": previous_elastic_deformation,
+                "previous_plastic_volume_ratio": previous_plastic_volume_ratio,
                 "stress": state_out.mpm.particle_stress,
                 "elastic_deformation": state_out.mpm.particle_elastic_strain,
                 "plastic_volume_ratio": state_out.mpm.particle_Jp,

@@ -23,27 +23,28 @@ def _specific_volume(p, cap):
     return 3.32 - LAMBDA * np.log(cap / 1_000.0) + KAPPA * np.log(cap / p)
 
 
-def _build_specimen(device, ocrs, *, solver_name="gs", mass=0.0):
+def _build_specimen(device, ocrs, *, solver_name="gs", mass=0.0, integration_scheme="pic", offset=0.05):
     builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
     SolverImplicitMPM.register_custom_attributes(builder)
     for i, ocr in enumerate(ocrs):
         cap = ocr * P0
+        attributes = {
+            "mpm:cam_clay_critical_state_ratio": M,
+            "mpm:cam_clay_compression_index": LAMBDA,
+            "mpm:cam_clay_swelling_index": KAPPA,
+            "mpm:cam_clay_shear_modulus": G,
+            "mpm:cam_clay_initial_pressure": P0,
+            "mpm:cam_clay_initial_preconsolidation_pressure": cap,
+            "mpm:cam_clay_initial_specific_volume": _specific_volume(P0, cap),
+        }
         # Massless MPM particles prescribe an affine grid velocity through APIC.
         # Separate cells give the material points independent strain histories.
         builder.add_particle(
-            wp.vec3(0.05 + 0.3 * i, 0.05, 0.05),
+            wp.vec3(offset + 0.3 * i, offset, offset),
             wp.vec3(0.0),
             mass,
             radius=0.03,
-            custom_attributes={
-                "mpm:cam_clay_critical_state_ratio": M,
-                "mpm:cam_clay_compression_index": LAMBDA,
-                "mpm:cam_clay_swelling_index": KAPPA,
-                "mpm:cam_clay_shear_modulus": G,
-                "mpm:cam_clay_initial_pressure": P0,
-                "mpm:cam_clay_initial_preconsolidation_pressure": cap,
-                "mpm:cam_clay_initial_specific_volume": _specific_volume(P0, cap),
-            },
+            custom_attributes=attributes,
         )
     model = builder.finalize(device=device)
     config = SolverImplicitMPM.Config(
@@ -53,6 +54,7 @@ def _build_specimen(device, ocrs, *, solver_name="gs", mass=0.0):
         constitutive_model="modified_cam_clay",
         solver=solver_name,
         tolerance=1.0e-7,
+        integration_scheme=integration_scheme,
     )
     return model, SolverImplicitMPM(model, config)
 
@@ -231,6 +233,37 @@ def test_cam_clay_dynamic_particle(test, device):
     test.assertGreater(float(np.trace(state.mpm.particle_qd_grad.numpy()[0])), 0.0)
 
 
+def test_cam_clay_gimp(test, device):
+    """Combine a particle's GIMP sub-points into one history that reaches the constant-volume critical state."""
+    ocrs = np.array([1.6, 8.0])
+    p_critical = P0 * (ocrs / 2.0) ** ((LAMBDA - KAPPA) / LAMBDA)
+    plastic_volume_ratio = {}
+    for scheme, offset in (("pic", 0.05), ("gimp", 0.1)):
+        # At offset 0.1 each GIMP particle domain (edge 0.06) is split over the 8 cells around a grid node.
+        # A kinematic particle split this way imposes a smaller velocity gradient than requested, so the
+        # check uses the critical state, which does not depend on the amount of shear.
+        model, solver = _build_specimen(device, ocrs, integration_scheme=scheme, offset=offset)
+        state = model.state()
+        for _i in range(90):
+            _step(solver, state, np.zeros(2), np.full(2, 0.0025))
+        if scheme == "gimp":
+            cells = solver._scratchpad.particle_cells.numpy()
+            np.testing.assert_array_equal((cells >= 0).sum(axis=1), 8)
+        p, q, cap, v = _state_invariants(state)
+        np.testing.assert_allclose(p, p_critical, rtol=0.02)
+        np.testing.assert_allclose(q, M * p, rtol=1.0e-3)
+        np.testing.assert_allclose(cap, 2.0 * p, rtol=1.0e-3)
+        np.testing.assert_allclose(v, _specific_volume(P0, ocrs * P0), rtol=1.0e-6)
+        # Elastic and plastic volume changes cancel at constant volume; summing a sub-point's update more
+        # than once would break this.
+        jp = state.mpm.particle_Jp.numpy().astype(np.float64)
+        fe = state.mpm.particle_elastic_strain.numpy().astype(np.float64)
+        np.testing.assert_allclose(np.linalg.det(fe) * jp, 1.0, atol=1.0e-3)
+        plastic_volume_ratio[scheme] = jp
+    test.assertTrue(np.all(np.abs(plastic_volume_ratio["pic"] - 1.0) > 2.0e-3))
+    np.testing.assert_allclose(plastic_volume_ratio["gimp"], plastic_volume_ratio["pic"], rtol=1.0e-3)
+
+
 class TestImplicitMPMCamClay(unittest.TestCase):
     pass
 
@@ -248,3 +281,4 @@ add_function_test(
 add_function_test(
     TestImplicitMPMCamClay, "test_cam_clay_dynamic_particle", test_cam_clay_dynamic_particle, devices=["cpu"]
 )
+add_function_test(TestImplicitMPMCamClay, "test_cam_clay_gimp", test_cam_clay_gimp, devices=["cpu"])
