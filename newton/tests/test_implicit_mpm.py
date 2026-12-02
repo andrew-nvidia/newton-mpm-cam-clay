@@ -141,6 +141,59 @@ def test_stress_virtual_work(test, device):
     np.testing.assert_allclose(work.numpy(), np.repeat(expected[:, None], 3, axis=1), rtol=2e-6, atol=2e-6)
 
 
+def test_min_node_fraction_bounds_inverse_mass(test, device):
+    """Nodes that a particle barely reaches keep the inertia of a node filled to ``min_node_fraction``."""
+    with wp.ScopedDevice(device):
+        h, dt, rho, min_fraction = 0.02, 0.001, 1500.0, 0.02
+        volume = h**3
+        position = np.array([0.93 * h, 0.9 * h, 0.95 * h])
+
+        def node_masses(config_fraction):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            SolverImplicitMPM.register_custom_attributes(builder)
+            builder.add_particle(pos=wp.vec3(*position), vel=wp.vec3(0.0), mass=rho * volume / 8, radius=h / 4)
+            model = builder.finalize(device=device)
+            solver = SolverImplicitMPM(
+                model,
+                SolverImplicitMPM.Config(
+                    voxel_size=h,
+                    grid_type="dense",
+                    grid_padding=0,
+                    velocity_basis="Q1",
+                    strain_basis="P0",
+                    collider_basis="Q1",
+                    warmstart_mode="none",
+                    air_drag=0.0,
+                    integration_scheme="pic",
+                    min_node_fraction=config_fraction,
+                ),
+            )
+            state = model.state()
+            pic = solver._particles_to_cells(state.particle_q)
+            scratch = solver._rebuild_scratchpad(pic)
+            solver._require_velocity_space_fields(scratch, True)
+            solver._compute_unconstrained_velocity(state, dt, pic, scratch, 1 / volume)
+            ids = scratch.velocity_field.space_partition.space_node_indices().numpy()
+            nodes = scratch.velocity_field.space.basis.node_positions().numpy()[ids].astype(float)
+            return nodes, 1.0 / scratch.inv_mass_matrix.numpy().astype(float)
+
+        nodes, plain = node_masses(0.0)
+        floored_nodes, floored = node_masses(min_fraction)
+        np.testing.assert_allclose(floored_nodes, nodes)
+        test.assertEqual(len(nodes), 8)
+
+        # Q1 weight of each node at the particle, times the particle's share (1/8) of the cell volume.
+        fraction = np.prod(np.clip(1.0 - np.abs(nodes - position) / h, 0.0, None), axis=1) / 8
+        np.testing.assert_allclose(plain, rho * fraction, rtol=1e-5)
+        below = fraction < min_fraction
+        test.assertTrue(below.any() and (~below).any())
+        np.testing.assert_allclose(floored[~below], plain[~below], rtol=1e-6)
+        np.testing.assert_allclose(floored[below], rho * min_fraction, rtol=1e-5)
+
+        with test.assertRaisesRegex(ValueError, "min_node_fraction"):
+            node_masses(1.5)
+
+
 def test_assembled_elastic_stiffness(test, device):
     """Recover axial force and affine stiffness from an assembled elastic cell."""
     with wp.ScopedDevice(device):
@@ -3757,6 +3810,12 @@ add_function_test(
 )
 
 add_function_test(TestImplicitMPM, "test_inactive_viscous_particles", test_inactive_viscous_particles, devices=devices)
+add_function_test(
+    TestImplicitMPM,
+    "test_min_node_fraction_bounds_inverse_mass",
+    test_min_node_fraction_bounds_inverse_mass,
+    devices=devices,
+)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2, failfast=True)

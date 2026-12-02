@@ -1150,6 +1150,19 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         With ``False``, ``mpm:young_modulus`` and ``mpm:poisson_ratio`` are
         ignored, even if they change at runtime.
         """
+        min_node_fraction: float = dataclass_field(default=0.0, kw_only=True)
+        """Smallest particle volume fraction that sets a grid node's inertia, in ``[0, 1]``.
+
+        A velocity node whose particles fill less than this fraction of its support gets the mass of a node
+        filled to it at the same density, which bounds the inverse mass of nearly empty nodes at free
+        surfaces and moving colliders. Such nodes can otherwise stall the implicit solve when particles cross
+        a grid plane next to a collider. Nodes filled beyond the fraction are unchanged; ``0`` disables the
+        floor.
+
+        .. experimental::
+
+            The node inertia floor may change without prior notice.
+        """
 
         # experimental
         gs_colored_contacts: bool | None = None
@@ -2028,6 +2041,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         if config.collider_velocity_mode not in ("forward", "backward"):
             raise ValueError(f"Invalid collider velocity mode: {config.collider_velocity_mode}")
         self.collider_velocity_mode = config.collider_velocity_mode
+
+        self.min_node_fraction = float(config.min_node_fraction)
+        if not (0.0 <= self.min_node_fraction <= 1.0):
+            raise ValueError(f"min_node_fraction must lie in [0, 1], got {config.min_node_fraction}")
 
         warmstart_mode = config.warmstart_mode
         if warmstart_mode not in ("none", "auto", "particles", "grid", "smoothed"):
@@ -4066,12 +4083,28 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
 
             drag = mpm_model.air_drag * dt
 
+            node_particle_fraction = node_particle_mass  # placeholder, unread while the floor is off
+            if self.min_node_fraction > 0.0:
+                node_particle_fraction = fem.integrate(
+                    integrate_active_fraction,
+                    quadrature=pic,
+                    fields={"phi": scratch.fraction_test},
+                    values={
+                        "inv_cell_volume": inv_cell_volume,
+                        "particle_flags": mpm_model.particle_flags,
+                    },
+                    output_dtype=float,
+                    temporary_store=self.temporary_store,
+                )
+
             wp.launch(
                 free_velocity,
                 dim=scratch.velocity_node_count,
                 inputs=[
                     velocity_int,
                     node_particle_mass,
+                    node_particle_fraction,
+                    self.min_node_fraction,
                     drag,
                 ],
                 outputs=[

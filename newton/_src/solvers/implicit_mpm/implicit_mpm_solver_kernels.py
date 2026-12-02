@@ -198,6 +198,8 @@ def integrate_velocity_apic(
 def free_velocity(
     velocity_int: wp.array[wp.vec3],
     node_particle_mass: wp.array[float],
+    node_particle_fraction: wp.array[float],
+    min_node_fraction: float,
     drag: float,
     inv_mass_matrix: wp.array[float],
     velocity_avg: wp.array[wp.vec3],
@@ -205,6 +207,12 @@ def free_velocity(
     i = wp.tid()
 
     pmass = node_particle_mass[i]
+    if min_node_fraction > 0.0:
+        # Nodes that particles fill only partly keep the inertia of a node filled to min_node_fraction
+        # at the same density, which bounds their inverse mass.
+        fraction = node_particle_fraction[i]
+        if fraction > 0.0 and fraction < min_node_fraction:
+            pmass *= min_node_fraction / fraction
     inv_particle_mass = 1.0 / (pmass + drag)
 
     vel = velocity_int[i] * inv_particle_mass
